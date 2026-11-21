@@ -83,23 +83,52 @@ enum CameraStreamTLV {
 protocol MediaSocket: AnyObject {
     func send(_ data: Data)
     func close()
+    /// Called with each datagram the viewer sends back (RTCP), on the media queue.
+    var onReceive: ((Data) -> Void)? { get set }
+    /// One-line state for the log (connection state, datagrams sent/failed/received); empty for fakes.
+    var diagnostics: String { get }
+}
+extension MediaSocket {
+    var diagnostics: String { "" }
+    var onReceive: ((Data) -> Void)? { get { nil } set {} }
 }
 
 final class NWMediaSocket: MediaSocket, @unchecked Sendable {
     private let connection: NWConnection
+    private let lock = NSLock()
+    var onReceive: ((Data) -> Void)?
+    private var state = "new", sent = 0, failed = 0, received = 0, lastError: String?
+    var diagnostics: String {
+        lock.lock(); defer { lock.unlock() }
+        return "\(state), \(sent) sent, \(failed) failed\(lastError.map { " (\($0))" } ?? ""), \(received) received"
+    }
     init(host: String, port: Int, localPort: Int, queue: DispatchQueue) {
         let parameters = NWParameters.udp
         parameters.allowLocalEndpointReuse = true
         if let local = NWEndpoint.Port(rawValue: UInt16(clamping: localPort)) { parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.any), port: local) }
         connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? 1, using: parameters)
+        connection.stateUpdateHandler = { [weak self] new in
+            guard let self else { return }
+            self.lock.lock(); self.state = "\(new)"; self.lock.unlock()
+        }
         connection.start(queue: queue)
         drain()
     }
     /// Controllers send RTCP back; nothing needs it, but unread datagrams would pile up.
     private func drain() {
-        connection.receiveMessage { [weak self] _, _, _, error in if error == nil { self?.drain() } }
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty { self.lock.lock(); self.received += 1; self.lock.unlock(); self.onReceive?(data) }
+            if error == nil { self.drain() }
+        }
     }
-    func send(_ data: Data) { connection.send(content: data, completion: .contentProcessed { _ in }) }
+    func send(_ data: Data) {
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            if let error { self.failed += 1; self.lastError = "\(error)" } else { self.sent += 1 }
+        })
+    }
     func close() { connection.cancel() }
 }
 
@@ -149,6 +178,8 @@ final class CameraStreamManager: @unchecked Sendable {
         var audioTimestamp = UInt32.random(in: 0...0xFFFF_FFFF)
         var counters = (videoPackets: 0, videoBytes: 0, audioPackets: 0, audioBytes: 0)
         var lastVideoTimestamp: UInt32 = 0
+        var rtcpLogged = 0
+        var cameraPackets = (video: 0, audio: 0), cameraFrames = 0, skippedBeforeKey = 0
         var timer: DispatchSourceTimer?
         var setupTimeout: DispatchWorkItem?
         init(setup: StreamSetup, cameraID: String, connection: ObjectIdentifier, ports: (Int, Int), ssrcs: (UInt32, UInt32)) {
@@ -165,8 +196,11 @@ final class CameraStreamManager: @unchecked Sendable {
             log("camera \(cameraID): unreadable stream setup request", .warning)
             return CameraStreamTLV.failureResponse(sessionID: TLV8.dictionary(request)?[1] ?? Data(count: 16), busy: false)
         }
-        guard let localAddress else {
-            log("camera \(cameraID): cannot tell which address the viewer reaches us on", .warning)
+        // The media address must be the same IP version the viewer gave: the HomeKit connection may have come in over IPv6
+        // while the viewer wants IPv4 media (answering with the wrong version makes Home.app give up at once).
+        let localAddress = Self.localAddress(toward: setup.address, ipv6: setup.ipv6) ?? localAddress
+        guard let localAddress, localAddress.contains(":") == setup.ipv6 else {
+            log("camera \(cameraID): cannot tell which \(setup.ipv6 ? "IPv6" : "IPv4") address the viewer reaches us on", .warning)
             return CameraStreamTLV.failureResponse(sessionID: setup.sessionID, busy: false)
         }
         guard sessions.count < Self.maxSessions else { return CameraStreamTLV.failureResponse(sessionID: setup.sessionID, busy: true) }
@@ -187,6 +221,28 @@ final class CameraStreamManager: @unchecked Sendable {
         let v6 = localAddress.contains(":")
         return CameraStreamTLV.setupResponse(setup, address: localAddress, ipv6: v6, videoPort: ports.0, audioPort: ports.1,
                                              videoSSRC: session.videoSSRC, audioSSRC: session.audioSSRC)
+    }
+
+    /// This Mac's address on the route to `host` (a connected UDP socket sends nothing but makes the kernel pick the source).
+    static func localAddress(toward host: String, ipv6: Bool) -> String? {
+        var hints = addrinfo(); hints.ai_family = ipv6 ? AF_INET6 : AF_INET; hints.ai_socktype = SOCK_DGRAM
+        var found: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, "9", &hints, &found) == 0, let info = found else { return nil }
+        defer { freeaddrinfo(found) }
+        let fd = socket(info.pointee.ai_family, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else { return nil }
+        var storage = sockaddr_storage(); var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let ok = withUnsafeMutablePointer(to: &storage) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
+        guard ok == 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let named = withUnsafePointer(to: &storage) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getnameinfo($0, length, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) } }
+        guard named == 0 else { return nil }
+        var text = String(cString: buffer)
+        if let scope = text.firstIndex(of: "%") { text = String(text[..<scope]) }
+        return text
     }
 
     private func allocatePort() -> Int {
@@ -233,10 +289,16 @@ final class CameraStreamManager: @unchecked Sendable {
         session.audioSRTP = SRTPSender(masterKey: session.setup.audioKey, masterSalt: session.setup.audioSalt)
         session.videoSocket = makeSocket(session.setup.address, session.setup.videoPort, session.localVideoPort)
         session.audioSocket = makeSocket(session.setup.address, session.setup.audioPort, session.localAudioPort)
+        let receiver = SRTPReceiver(masterKey: session.setup.videoKey, masterSalt: session.setup.videoSalt)
+        session.videoSocket?.onReceive = { [weak self, weak session] data in
+            guard let self, let session else { return }
+            self.logViewerRTCP(data, session, receiver)
+        }
         let wantsAudio = selection.audio.map { $0.codec == 3 && $0.sampleRateCode == 2 } ?? false   // Opus at 24 kHz is all we offer
         let audio = selection.audio
         let id = selection.sessionID
         let cameraID = session.cameraID
+        log("camera \(cameraID): video ssrc \(String(video.ssrc, radix: 16)) (we announced \(String(session.videoSSRC, radix: 16))), payload type \(video.payloadType), mtu \(video.mtu); audio " + (audio.map { "ssrc \(String($0.ssrc, radix: 16)) (announced \(String(session.audioSSRC, radix: 16))), payload type \($0.payloadType), codec \($0.codec)" } ?? "none"), .info)
         log("camera \(cameraID): live view started for \(session.setup.address) (\(video.width)x\(video.height), up to \(video.maxBitrateKbps) kbps)", .info)
         onActivity(cameraID, true)
 
@@ -257,7 +319,10 @@ final class CameraStreamManager: @unchecked Sendable {
                     if wantsAudio, let a = offered.first(where: { $0.kind == "audio" && $0.codec == "MPEG4-GENERIC" }) { out.append(a) }
                     return out
                 }
-                self?.queue.async { self?.streamsReady(id, chosen, video, audio) }
+                self?.queue.async {
+                    self?.log("camera \(cameraID): camera stream open, sending \(chosen.map { "\($0.kind) \($0.codec)" }.joined(separator: ", "))", .info)
+                    self?.streamsReady(id, chosen, video, audio)
+                }
             } catch {
                 self?.queue.async {
                     self?.log("camera \(cameraID): could not open the camera stream: \(error)", .error)
@@ -271,7 +336,8 @@ final class CameraStreamManager: @unchecked Sendable {
         guard let session = sessions[id] else { return }
         if let v = chosen.first(where: { $0.kind == "video" }) {
             let sets = SDP.parameterSets(v.fmtp)
-            session.videoPacketizer = H264Packetizer(payloadType: video.payloadType, ssrc: video.ssrc, mtu: video.mtu, sps: sets.sps, pps: sets.pps)
+            session.videoPacketizer = H264Packetizer(payloadType: video.payloadType, ssrc: session.videoSSRC,   // the SSRC we announced; the selection's is the viewer's own
+                                               mtu: video.mtu, sps: sets.sps, pps: sets.pps)
         }
         if let a = chosen.first(where: { $0.kind == "audio" }), let audio, let config = AudioTranscoder.configBytes(a.fmtp["config"]) {
             session.aac = AACDepacketizer(fmtp: a.fmtp)
@@ -282,17 +348,56 @@ final class CameraStreamManager: @unchecked Sendable {
         // RTCP sender reports keep the viewer's player in sync and tell it the stream is alive.
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 2, repeating: 5)
-        timer.setEventHandler { [weak self, weak session] in if let self, let session { self.sendReports(session, video.ssrc, audio?.ssrc ?? session.audioSSRC) } }
+        timer.setEventHandler { [weak self, weak session] in if let self, let session { self.sendReports(session, session.videoSSRC, session.audioSSRC) } }
         timer.resume()
         session.timer = timer
     }
 
+    /// What the viewer says back: receiver reports (loss, jitter) and feedback requests (picture loss, NACK) tell whether
+    /// it can decode what we send. The viewer protects its RTCP with the key we echoed it.
+    private func logViewerRTCP(_ data: Data, _ session: Session, _ receiver: SRTPReceiver?) {
+        guard let plain = receiver?.unprotect(rtcp: data) else {
+            if session.rtcpLogged < 8 { session.rtcpLogged += 1; log("camera \(session.cameraID): viewer RTCP, \(data.count) bytes, did not authenticate with our key", .warning) }
+            return
+        }
+        var notes: [String] = []
+        var i = plain.startIndex
+        while i + 4 <= plain.endIndex {
+            let count = Int(plain[i] & 0x1F), type = plain[i + 1]
+            let words = Int(plain[i + 2]) << 8 | Int(plain[i + 3])
+            let end = min(i + 4 + words * 4, plain.endIndex)
+            func be32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 << 8 | UInt32(plain[at + $1]) } }
+            switch type {
+            case 201 where count > 0 && i + 8 + 24 <= end:
+                let b = i + 8
+                notes.append("receiver report about ssrc \(String(be32(b), radix: 16)): \(Int(plain[b + 4]) * 100 / 256)% lost, \(be32(b + 4) & 0xFFFFFF) total lost, highest seq \(be32(b + 8)), jitter \(be32(b + 12))")
+            case 201: notes.append("empty receiver report")
+            case 205: notes.append("feedback request (generic NACK/transport, fmt \(count))")
+            case 206: notes.append("feedback request (picture loss/payload-specific, fmt \(count))")
+            default: notes.append("RTCP type \(type)")
+            }
+            i = end
+        }
+        // The first few always; after that only feedback requests, which mean trouble.
+        let trouble = notes.contains { $0.contains("feedback") || $0.contains("highest seq 0,") }
+        if session.rtcpLogged < 6 || trouble && session.rtcpLogged < 40 {
+            session.rtcpLogged += 1
+            log("camera \(session.cameraID): viewer says: \(notes.joined(separator: "; "))", .info)
+        }
+    }
+
     private func deliver(_ media: SDPMedia, _ packet: RTPPacket, _ session: Session) {
+        if media.kind == "video" { session.cameraPackets.video += 1 } else { session.cameraPackets.audio += 1 }
         if media.kind == "video" {
             guard let packetizer = session.videoPacketizer, let srtp = session.videoSRTP, let socket = session.videoSocket else { return }
             for unit in session.depacketizer.push(packet) {
+                session.cameraFrames += 1
                 // A viewer cannot start from the middle of a group of pictures.
-                if !session.sawKeyFrame { guard unit.isKeyFrame else { continue }; session.sawKeyFrame = true }
+                if !session.sawKeyFrame {
+                    guard unit.isKeyFrame else { session.skippedBeforeKey += 1; continue }
+                    session.sawKeyFrame = true
+                    log("camera \(session.cameraID): first key frame (\(unit.nals.map { String($0[$0.startIndex] & 0x1F) }.joined(separator: ","))) after skipping \(session.skippedBeforeKey) frames; sending video", .info)
+                }
                 for out in packetizer.packets(for: unit) {
                     session.lastVideoTimestamp = out.timestamp
                     guard let protected = srtp.protect(rtp: out.data) else { continue }
@@ -317,6 +422,8 @@ final class CameraStreamManager: @unchecked Sendable {
 
     /// RTCP sender reports (RFC 3550 6.4.1), protected with SRTCP.
     private func sendReports(_ session: Session, _ videoSSRC: UInt32, _ audioSSRC: UInt32) {
+        let c = session.counters
+        log("camera \(session.cameraID): from camera \(session.cameraPackets.video) video/\(session.cameraPackets.audio) audio packets, \(session.cameraFrames) frames; to viewer \(c.videoPackets) video (\(c.videoBytes) B)/\(c.audioPackets) audio; video socket: \(session.videoSocket?.diagnostics ?? "-"); audio socket: \(session.audioSocket?.diagnostics ?? "-")", .info)
         func report(ssrc: UInt32, rtpTimestamp: UInt32, packets: Int, bytes: Int) -> Data {
             let now = Date().timeIntervalSince1970 + 2_208_988_800   // NTP epoch is 1900
             let seconds = UInt32(truncatingIfNeeded: Int(now)), fraction = UInt32(truncatingIfNeeded: Int((now - floor(now)) * 4_294_967_296))
