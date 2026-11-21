@@ -27,6 +27,13 @@ final class ActionRouter: ActionExecutor, @unchecked Sendable {
     }
     private var _shortcuts: ShortcutRunner?
 
+    /// nil in dry-run, so a rehearsal never plays a song.
+    var music: MusicPlayer? {
+        get { lock.withLock { _music } }
+        set { lock.withLock { _music = newValue } }
+    }
+    private var _music: MusicPlayer?
+
     private var _kasa: KasaBridge?
     var kasa: KasaBridge? {
         get { lock.withLock { _kasa } }
@@ -40,6 +47,12 @@ final class ActionRouter: ActionExecutor, @unchecked Sendable {
         case .alarm(.soundStart(let name)):
             guard let runner = shortcuts else { log(LogEntry(category: "dry-run", message: "would run Shortcut ‘\(name)’")); return }
             return try runner.start(name)
+        case .alarm(.musicStart(let m)):
+            guard let player = music else { log(LogEntry(category: "dry-run", message: "would play ‘\(m.track)’ on \(m.speakers.isEmpty ? "the current speakers" : m.speakers.joined(separator: ", "))")); return }
+            return try await player.play(m)
+        case .alarm(.musicStop(let m)):
+            guard let player = music else { log(LogEntry(category: "dry-run", message: "would stop ‘\(m.track)’")); return }
+            return try await player.stop()
         case .alarm(.soundStop(let started, let stop)):
             guard let runner = shortcuts else { log(LogEntry(category: "dry-run", message: "would stop Shortcut ‘\(started)’")); return }
             return await runner.stop(started: started, stop: stop)
@@ -182,7 +195,7 @@ public final class Hub: @unchecked Sendable {
         // Lutron (input, and output for `lutron` actions)
         var lutronBridge: LutronBridge?
         let router = ActionRouter(hue: executor, log: log)
-        if !dryRun { router.shortcuts = ShortcutRunner(log: log) }
+        if !dryRun { router.shortcuts = ShortcutRunner(log: log); router.music = MusicPlayer(log: log) }
         // Dry runs must not touch the real hold state.
         let relay = SwitchRelay()
         let snapshotRelay = SnapshotRelay()

@@ -60,15 +60,25 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>HouseBridge talks to your Lutron, Hue, UniFi, Kasa and Matter devices on the local network.</string>
   <key>NSHomeKitUsageDescription</key>
   <string>HouseBridge reads your smoke, carbon monoxide, temperature and humidity sensors from Home so it can react to them and show them. It never changes your accessories.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>HouseBridge plays an alarm sound (a song from your Music library) on your HomePods by controlling the Music app.</string>
   <key>NSBonjourServices</key>
   <array><string>_hap._tcp</string><string>_matter._tcp</string><string>_matterc._udp</string><string>_meshcop._udp</string></array>
 </dict></plist>
 PLIST
 
+# HouseBridge sends Apple events to the Music app (the alarm's music), which the hardened runtime only allows with this.
+cat > .build/housebridge.entitlements <<ENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>
+ENT
 # No --deep on the app: the helper already carries its own signature and HomeKit profile, and re-signing it
 # (ad-hoc, without the entitlement) would stop it from reading HomeKit.
-codesign --force --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/housebridgectl"
-codesign --force --options runtime --sign "$IDENTITY" "$APP"
+codesign --force --options runtime --entitlements .build/housebridge.entitlements --sign "$IDENTITY" "$APP/Contents/MacOS/housebridgectl"
+codesign --force --options runtime --entitlements .build/housebridge.entitlements --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 
 # ditto keeps the signature and attributes intact; plain zip/cp-over-network can break them.

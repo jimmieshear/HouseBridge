@@ -14,6 +14,22 @@ public enum AlarmStep: Sendable {
     case soundStart(shortcut: String)
     /// Runs the optional stop Shortcut and ends the start one if it is still running.
     case soundStop(started: String, stop: String?)
+    /// Plays a song from the Music library, looping, on the named HomePods / AirPlay speakers.
+    case musicStart(AlarmMusic)
+    /// Stops the Music app.
+    case musicStop(AlarmMusic)
+}
+
+/// `sound: { music: … }`: a song in the Music library played by HouseBridge itself (no Shortcut involved).
+public struct AlarmMusic: Sendable, Equatable {
+    /// Exact name of a track in the library.
+    public var track: String
+    /// HomePod / AirPlay speaker names as Music shows them; empty keeps whatever Music was playing to.
+    public var speakers: [String] = []
+    /// `speakers: all`: every speaker Music can see (HomePods, Apple TVs, this Mac's own speakers, ...).
+    public var allSpeakers = false
+    /// 0–100, applied to Music and to each speaker; nil leaves the volume alone.
+    public var volume: Int?
 }
 
 /// "Someone is at the house and nobody is home": lights, a red accent light and a sound, until `keepSeconds`
@@ -34,17 +50,20 @@ public struct Alarm: Sendable {
     public var normalKelvin: Int
     public var soundStart: String?
     public var soundStop: String?
+    public var music: AlarmMusic?
 
     var startSteps: [AlarmStep] {
         var steps: [AlarmStep] = [.start(exceptRooms: exceptRooms, accentLights: accentLights, accentColor: accentColor, brightness: brightness)]
         steps += lutronSwitches.map { .lutron(device: $0, on: true) }
         if let soundStart { steps.append(.soundStart(shortcut: soundStart)) }
+        if let music { steps.append(.musicStart(music)) }
         return steps
     }
 
     var endSteps: [AlarmStep] {
         var steps: [AlarmStep] = []
         if let soundStart { steps.append(.soundStop(started: soundStart, stop: soundStop)) }
+        if let music { steps.append(.musicStop(music)) }
         // Off regardless of how they were: their own motion rules would switch them off after a few minutes anyway.
         steps += lutronSwitches.map { .lutron(device: $0, on: false) }
         steps.append(.end(accentLights: accentLights, kelvin: normalKelvin))
@@ -94,17 +113,35 @@ extension ConfigLoader {
             color = try a.string("color") ?? color
             guard ColorMath.xy(fromHex: color) != nil else { throw ConfigError(path: a.path + ".color", message: "expected a hex color like \"#FF0000\"") }
         }
-        var start: String?, stop: String?
+        var start: String?, stop: String?, music: AlarmMusic?
         if let s = try r.reader("sound") {
-            try s.rejectUnknown(["start", "stop"])
-            start = try s.requireString("start")
-            stop = try s.string("stop")
+            try s.rejectUnknown(["start", "stop", "music", "speakers", "volume"])
+            if let track = try s.string("music") {
+                guard s.map["start"] == nil, s.map["stop"] == nil else {
+                    throw ConfigError(path: s.path, message: "use either 'music:' (a song HouseBridge plays itself) or 'start:'/'stop:' (Shortcuts), not both")
+                }
+                guard !track.isEmpty else { throw ConfigError(path: s.path + ".music", message: "needs the name of a song in your Music library") }
+                let named = try s.stringList("speakers")
+                var m = AlarmMusic(track: track, speakers: named)
+                if named.count == 1, named[0].caseInsensitiveCompare("all") == .orderedSame { m.speakers = []; m.allSpeakers = true }
+                if let v = try s.int("volume") {
+                    guard (0...100).contains(v) else { throw ConfigError(path: s.path + ".volume", message: "must be 0–100") }
+                    m.volume = v
+                }
+                music = m
+            } else {
+                guard s.map["speakers"] == nil, s.map["volume"] == nil else {
+                    throw ConfigError(path: s.path, message: "'speakers:' and 'volume:' go with 'music:'")
+                }
+                start = try s.requireString("start")
+                stop = try s.string("stop")
+            }
         }
         let kelvin = try r.int("normal_color_temp_kelvin") ?? 2700
         guard (2000...6500).contains(kelvin) else { throw ConfigError(path: r.path + ".normal_color_temp_kelvin", message: "must be 2000–6500") }
         return Alarm(name: try r.requireString("name"), enabled: try r.bool("enabled") ?? true, triggers: triggers,
                      keepSeconds: keep, maxSeconds: maxMinutes * 60, exceptRooms: except, brightness: brightness,
-                     lutronSwitches: lutronSwitches, accentLights: accent, accentColor: color, normalKelvin: kelvin, soundStart: start, soundStop: stop)
+                     lutronSwitches: lutronSwitches, accentLights: accent, accentColor: color, normalKelvin: kelvin, soundStart: start, soundStop: stop, music: music)
     }
 }
 

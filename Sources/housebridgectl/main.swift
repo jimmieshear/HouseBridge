@@ -24,6 +24,7 @@ func usage() -> Never {
       forget-host [<ip>]   Forget the pinned TLS certificate of a Hue/UniFi host (after a firmware update or reset); no argument lists pinned hosts
       pair-hue             Pair with the Hue bridge (press its link button first)
       create-scene <name> --room <room|zone> --kelvin <K> [--brightness 1-100] [--replace]
+      sound speakers|start [alarm]|stop  Try an alarm's music (sound: { music: … }) without an alarm, and list the HomePods/AirPlay speakers Music sees
       check-hue [name]  Read-only: scenes vs light_defaults, smart scenes (Natural light) and Hue-app routines, to see what changes the lights besides HouseBridge
                            Save a scene on the Hue bridge with an exact white temperature (default brightness 100)
       pair-lutron [<ip>] [--out <dir>]  Pair with a Lutron Smart Bridge (Pro/RA2 Select) and write ca.pem, cert.pem, key.pem (default: <config home>/lutron)
@@ -444,6 +445,31 @@ case "create-scene":
         fileLog.write(category: "hue", message: "\(r.updated ? "updated" : "created") scene “\(name)” in “\(room)” (\(kelvin) K, \(r.lights) lights)")
         print("\(r.updated ? "Updated" : "Created") scene “\(name)” in “\(room)”: \(kelvin) K at \(Int(brightness))% on \(r.lights) light(s). It now appears in the Hue app.")
     } catch { fail("create-scene failed: \(describeError(error))") }
+
+case "sound":
+    // Try an alarm's music without waiting for an alarm: `sound speakers | start [alarm name] | stop`.
+    let action = args.dropFirst().first ?? ""
+    let player = MusicPlayer(log: { print("  \($0.category): \($0.message)") })
+    do {
+        switch action {
+        case "speakers":
+            let names = try await MusicPlayer.speakers()
+            print(names.isEmpty ? "Music sees no AirPlay speakers. Check the HomePods are on this network and awake." : "Speakers Music can play to (use these names in `speakers:`):\n" + names.map { "  • \($0)" }.joined(separator: "\n"))
+        case "start":
+            let config = loadConfig()
+            let wanted = args.dropFirst(2).first
+            guard let alarm = config.alarms.first(where: { $0.music != nil && (wanted == nil || $0.name.caseInsensitiveCompare(wanted!) == .orderedSame) }),
+                  let music = alarm.music else {
+                fail("No alarm with `sound: { music: … }` in the config" + (wanted.map { " named “\($0)”" } ?? "") + ".")
+            }
+            print("Playing for alarm “\(alarm.name)”. Stop it with: housebridgectl sound stop")
+            try await player.play(music)
+        case "stop":
+            try await player.stop()
+        default:
+            fail("Usage: housebridgectl sound speakers | start [alarm name] | stop")
+        }
+    } catch { fail("sound \(action) failed: \(error)") }
 
 case "check-hue":
     // What the Hue bridge itself does to the lights (scenes vs light_defaults, smart scenes, routines). Read-only.

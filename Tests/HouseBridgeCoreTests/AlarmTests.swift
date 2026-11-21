@@ -31,6 +31,7 @@ final class AlarmTests: XCTestCase {
         e.actions.compactMap { a -> String? in
             guard case .alarm(let s) = a else { return nil }
             switch s { case .start: return "start"; case .end: return "end"; case .soundStart: return "sound"; case .soundStop: return "stop"
+            case .musicStart: return "music"; case .musicStop: return "music-stop"
             case .lutron(let d, let on): return "\(d.prefix(1).lowercased())\(on ? "+" : "-")" }
         }
     }
@@ -132,5 +133,92 @@ final class AlarmTests: XCTestCase {
         try await settle()
         XCTAssertTrue(steps(exec).isEmpty)
         await engine.stop()
+    }
+}
+
+final class AlarmMusicTests: XCTestCase {
+    private func parse(_ sound: String) throws -> Alarm {
+        let yaml = """
+        hue: { host: 1.1.1.1 }
+        unifi: { host: 2.2.2.2, username: u, password: p }
+        alarms:
+          - name: Intruder
+            when: [{ unifi: Front Camera, event: person }]
+            sound: \(sound)
+        """
+        return try ConfigLoader.parse(yaml).alarms[0]
+    }
+
+    func testMusicSoundParsesWithSpeakersAndVolume() throws {
+        let a = try parse("{ music: Dog Barking, speakers: [Kitchen, Living Room], volume: 80 }")
+        XCTAssertEqual(a.music, AlarmMusic(track: "Dog Barking", speakers: ["Kitchen", "Living Room"], volume: 80))
+        XCTAssertNil(a.soundStart)
+        let bare = try parse("{ music: Dog Barking }")
+        XCTAssertEqual(bare.music, AlarmMusic(track: "Dog Barking", speakers: [], volume: nil))
+        // One speaker may be written as plain text.
+        XCTAssertEqual(try parse("{ music: Dog Barking, speakers: Kitchen }").music?.speakers, ["Kitchen"])
+    }
+
+    func testRejectsMixedOrBadSound() {
+        XCTAssertThrowsError(try parse("{ music: Dog Barking, start: Dog }"), "music and Shortcuts together")
+        XCTAssertThrowsError(try parse("{ speakers: [Kitchen] }"), "speakers need music")
+        XCTAssertThrowsError(try parse("{ music: Dog Barking, volume: 150 }"), "volume range")
+        XCTAssertThrowsError(try parse("{ music: Dog Barking, color: red }"), "unknown key")
+        XCTAssertNoThrow(try parse("{ start: Dog Barking, stop: Stop Dog Barking }"), "Shortcuts still work")
+    }
+
+    func testStartAndEndStepsPlayThenStop() throws {
+        let a = try parse("{ music: Dog Barking }")
+        let start = a.startSteps.map { if case .musicStart = $0 { "music" } else { "other" } }
+        XCTAssertEqual(start.last, "music", "the song starts after the lights")
+        let end = a.endSteps.map { if case .musicStop = $0 { "stop" } else { "other" } }
+        XCTAssertEqual(end.first, "stop", "the song stops before the lights go back")
+    }
+
+    /// The AppleScript text is valid against Music's real scripting dictionary (checked with osacompile where available).
+    func testScriptsCompile() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/osacompile") else { throw XCTSkip("osacompile not available") }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hb-osa-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (name, text) in [("play", MusicPlayer.playScript), ("stop", MusicPlayer.stopScript), ("speakers", MusicPlayer.speakersScript)] {
+            let source = dir.appendingPathComponent("\(name).applescript")
+            try text.write(to: source, atomically: true, encoding: .utf8)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+            p.arguments = ["-o", dir.appendingPathComponent("\(name).scpt").path, source.path]
+            let err = Pipe(); p.standardError = err
+            try p.run(); p.waitUntilExit()
+            XCTAssertEqual(p.terminationStatus, 0, "\(name): " + String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+    }
+}
+
+final class AlarmAllSpeakersTests: XCTestCase {
+    private func music(_ sound: String) throws -> AlarmMusic? {
+        try ConfigLoader.parse("""
+        hue: { host: 1.1.1.1 }
+        unifi: { host: 2.2.2.2, username: u, password: p }
+        alarms:
+          - name: A
+            when: [{ unifi: Front Camera, event: person }]
+            sound: \(sound)
+        """).alarms[0].music
+    }
+
+    func testAllSpeakersAtFullVolume() throws {
+        let m = try XCTUnwrap(music("{ music: Dog Barking, speakers: all, volume: 100 }"))
+        XCTAssertTrue(m.allSpeakers)
+        XCTAssertEqual(m.speakers, [])
+        XCTAssertEqual(m.volume, 100)
+        XCTAssertTrue(try XCTUnwrap(music("{ music: Dog Barking, speakers: ALL }")).allSpeakers, "any capitalization")
+        // Names are still names, and a list that merely contains "all" among others is not "all".
+        XCTAssertFalse(try XCTUnwrap(music("{ music: Dog Barking, speakers: [Kitchen] }")).allSpeakers)
+        XCTAssertFalse(try XCTUnwrap(music("{ music: Dog Barking, speakers: [Kitchen, all] }")).allSpeakers)
+    }
+
+    func testPlayScriptHandlesAll() {
+        XCTAssertTrue(MusicPlayer.playScript.contains("set current AirPlay devices to (every AirPlay device)"))
+        XCTAssertTrue(MusicPlayer.playScript.contains("item 4 of argv"))
     }
 }

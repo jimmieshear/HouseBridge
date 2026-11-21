@@ -82,7 +82,7 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
     /// failure is rethrown afterwards, so one unreachable bulb can't stop the rest.
     private func alarm(_ step: AlarmStep) async throws {
         switch step {
-        case .lutron, .soundStart, .soundStop:
+        case .lutron, .soundStart, .soundStop, .musicStart, .musicStop:
             return   // handled by the router
         case .start(let except, let accent, let color, let brightness):
             let inv = try await client.inventory(refresh: true)
