@@ -26,6 +26,8 @@ actor GestureDetector {
         self.emit = emit
     }
 
+    func isDown(_ key: String) -> Bool { states[key]?.isDown ?? false }
+
     func press(_ event: TriggerEvent) {
         var s = states[event.key] ?? State()
         s.generation += 1
@@ -244,6 +246,9 @@ public actor RuleEngine {
         if event.source == .pico {
             if event.kind == "press" { await detector?.press(event) }
             if event.kind == "release" {
+                // Some bridges/remotes deliver only the release of a quick tap (seen on a Caseta Pico): without a press the
+                // detector would drop it and the button would do nothing, so count it as a tap.
+                if let detector, !(await detector.isDown(event.key)) { await detector.press(event) }
                 await detector?.release(event, wantsDoubleTap: wantsDoubleTap(event))
             }
         }

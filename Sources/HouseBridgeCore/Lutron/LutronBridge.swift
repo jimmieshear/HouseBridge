@@ -58,6 +58,7 @@ public final class LutronBridge: @unchecked Sendable {
     private var buttonsByHref: [String: (LutronDevice, LutronButton)] = [:]
     private var devicesByZone: [String: LutronDevice] = [:]
     private var zoneState: [String: Bool] = [:]
+    private var unhandledLogged = 0
 
     // Output side: written by the session, read by rule actions from any thread.
     private let outLock = NSLock()
@@ -211,8 +212,9 @@ public final class LutronBridge: @unchecked Sendable {
         outLock.withLock { liveConnection = conn; switchDevices = inv.switches }
         defer { outLock.withLock { if liveConnection === conn { liveConnection = nil } } }
 
-        for href in buttonsByHref.keys {
-            _ = try await conn.request("SubscribeRequest", "\(href)/status/event")
+        for (href, entry) in buttonsByHref.sorted(by: { $0.key < $1.key }) {
+            let response = try await conn.request("SubscribeRequest", "\(href)/status/event")
+            log(LogEntry(category: "lutron", message: "subscribed to \(entry.0.name) button \(entry.1.number) (\(LutronInventory.buttonName(number: entry.1.number))): \(Self.status(of: response))"))
         }
         let zones = try await conn.request("SubscribeRequest", "/zone/status")
         for item in ((zones["Body"] as? JSON)?["ZoneStatuses"] as? [JSON]) ?? [] { prime(item) }
@@ -286,18 +288,31 @@ public final class LutronBridge: @unchecked Sendable {
             handleZone(zone)
         } else if let zones = body["ZoneStatuses"] as? [JSON] {
             zones.forEach(handleZone)
+        } else if unhandledLogged < 40 {
+            // A press that comes in some other shape would otherwise vanish without a trace.
+            unhandledLogged += 1
+            let raw = (try? JSONSerialization.data(withJSONObject: message)).map { String(decoding: $0, as: UTF8.self) } ?? "?"
+            log(LogEntry(category: "lutron", message: "unhandled message: \(raw.prefix(400))"))
         }
     }
 
     private func handleButton(_ status: JSON) {
+        let raw = (try? JSONSerialization.data(withJSONObject: status)).map { String(decoding: $0, as: UTF8.self) } ?? "?"
         guard let href = (status["Button"] as? JSON)?["href"] as? String,
               let (device, button) = buttonsByHref[href],
-              let type = (status["ButtonEvent"] as? JSON)?["EventType"] as? String else { return }
+              let type = (status["ButtonEvent"] as? JSON)?["EventType"] as? String else {
+            log(LogEntry(level: .warning, category: "lutron", message: "button message not understood: \(raw)"))
+            return
+        }
         let kind: String
         switch type {
         case "Press": kind = "press"
         case "Release": kind = "release"
-        default: return // LongHold / MultiTap: HouseBridge derives its own gestures from press/release timing.
+        default:
+            // LongHold / MultiTap: HouseBridge derives its own gestures from press/release timing. Logged so a bridge that
+            // reports a quick press this way instead of as "Press" can be seen.
+            log(LogEntry(category: "lutron", message: "ignored \(type) on \(device.name) button \(button.number)"))
+            return
         }
         let name = LutronInventory.buttonName(number: button.number)
         emit(TriggerEvent(source: .pico, device: device.fullName,

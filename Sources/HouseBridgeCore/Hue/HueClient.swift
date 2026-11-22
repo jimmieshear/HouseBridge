@@ -136,6 +136,12 @@ public final class HueClient: @unchecked Sendable {
                 throw HueError.http(HTTPFailure(status: status, body: String(decoding: data, as: UTF8.self)))
             }
             let object = try parseJSON(data) as? JSON
+            // A command Hue could not carry out (a light that is not reachable, a value it refuses) comes back as 207 or
+            // even 200 with the reasons in "errors"; without this check the rule looks as if it worked.
+            if method != "GET", let errors = object?["errors"] as? [JSON], !errors.isEmpty {
+                let reasons = errors.compactMap { $0["description"] as? String }.joined(separator: "; ")
+                throw HueError.http(HTTPFailure(status: status, body: "\(method) \(path): Hue refused: \(reasons.isEmpty ? String(decoding: data, as: UTF8.self) : reasons)"))
+            }
             return object?["data"] as? [JSON] ?? []
         }
         throw HueError.http(HTTPFailure(status: 429, body: "Too Many Requests"))   // not reached; the last attempt throws above
