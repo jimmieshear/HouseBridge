@@ -61,7 +61,7 @@ struct HomeKitHelperLauncher {
     func launch(_ url: URL) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-g", "-j", "-a", url.path]   // don't activate, start hidden
+        process.arguments = ["-a", url.path]   // foreground: homed refuses HomeKit reads from a background process
         let output = Pipe()
         process.standardError = output; process.standardOutput = output
         do { try process.run() } catch { return "\(error)" }

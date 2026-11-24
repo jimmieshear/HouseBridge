@@ -26,14 +26,14 @@
 			CODE_SIGN_STYLE = Automatic; CODE_SIGN_ENTITLEMENTS = HouseBridgeHomeKit.entitlements; DEVELOPMENT_TEAM = F9CCHTJ5E8;
 			PRODUCT_BUNDLE_IDENTIFIER = local.housebridge.probe; PRODUCT_NAME = HouseBridgeHomeKit; GENERATE_INFOPLIST_FILE = YES;
 			INFOPLIST_KEY_NSHomeKitUsageDescription = "Watches HomeKit smoke, CO, temperature and humidity sensors and passes them to HouseBridge.";
-			INFOPLIST_KEY_LSBackgroundOnly = YES; INFOPLIST_KEY_CFBundleDisplayName = HouseBridgeHomeKit; SUPPORTS_MACCATALYST = YES; SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO; DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
+			INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES; INFOPLIST_KEY_CFBundleDisplayName = HouseBridgeHomeKit; SUPPORTS_MACCATALYST = YES; SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO; DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 			IPHONEOS_DEPLOYMENT_TARGET = 27.0; TARGETED_DEVICE_FAMILY = "1,2,6"; ENABLE_APP_SANDBOX = NO;
 		};};
 		C4 /* Release */ = {isa = XCBuildConfiguration; name = Release; buildSettings = {
 			CODE_SIGN_STYLE = Automatic; CODE_SIGN_ENTITLEMENTS = HouseBridgeHomeKit.entitlements; DEVELOPMENT_TEAM = F9CCHTJ5E8;
 			PRODUCT_BUNDLE_IDENTIFIER = local.housebridge.probe; PRODUCT_NAME = HouseBridgeHomeKit; GENERATE_INFOPLIST_FILE = YES;
 			INFOPLIST_KEY_NSHomeKitUsageDescription = "Watches HomeKit smoke, CO, temperature and humidity sensors and passes them to HouseBridge.";
-			INFOPLIST_KEY_LSBackgroundOnly = YES; INFOPLIST_KEY_CFBundleDisplayName = HouseBridgeHomeKit; SUPPORTS_MACCATALYST = YES; SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO; DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
+			INFOPLIST_KEY_LSUIElement = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES; INFOPLIST_KEY_CFBundleDisplayName = HouseBridgeHomeKit; SUPPORTS_MACCATALYST = YES; SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO; DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 			IPHONEOS_DEPLOYMENT_TARGET = 27.0; TARGETED_DEVICE_FAMILY = "1,2,6"; ENABLE_APP_SANDBOX = NO;
 		};};
 	};

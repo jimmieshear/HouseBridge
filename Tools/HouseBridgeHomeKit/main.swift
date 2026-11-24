@@ -13,6 +13,7 @@
 //    "value":<number>,"reachable":<bool>,"ts":<unix seconds>}
 import Foundation
 import HomeKit
+import UIKit
 
 func err(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
@@ -189,8 +190,11 @@ final class Watcher: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAccessor
                 for item in items where item.accessory.isReachable {
                     group.addTask {
                         await withTaskGroup(of: Void.self) { race in
-                            race.addTask { try? await item.characteristic.readValue() }
-                            race.addTask { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+                            race.addTask {
+                                do { try await item.characteristic.readValue() }
+                                catch { err("read \(item.accessory.name) \(item.kind): \((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)") }
+                            }
+                            race.addTask { try? await Task.sleep(nanoseconds: 5_000_000_000); if !Task.isCancelled { err("read \(item.accessory.name) \(item.kind): no answer in 5 s") } }
                             _ = await race.next()
                             race.cancelAll()
                         }
@@ -268,11 +272,14 @@ final class Lister: NSObject, HMHomeManagerDelegate {
                 guard !items.isEmpty else { continue }
                 if accessory.isReachable {
                     await withTaskGroup(of: Void.self) { group in
-                        for (c, _) in items where c.properties.contains(HMCharacteristicPropertyReadable) {
+                        for (c, label) in items where c.properties.contains(HMCharacteristicPropertyReadable) {
                             group.addTask {
                                 await withTaskGroup(of: Void.self) { race in
-                                    race.addTask { try? await c.readValue() }
-                                    race.addTask { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+                                    race.addTask {
+                                        do { try await c.readValue() }
+                                        catch { err("read \(accessory.name) \(label): \((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)") }
+                                    }
+                                    race.addTask { try? await Task.sleep(nanoseconds: 5_000_000_000); if !Task.isCancelled { err("read \(accessory.name) \(label): no answer in 5 s") } }
                                     _ = await race.next(); race.cancelAll()
                                 }
                             }
@@ -295,32 +302,71 @@ final class Lister: NSObject, HMHomeManagerDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--list") {
-    let lister = Lister()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 120) { err("timed out waiting for HomeKit"); exit(2) }
-    withExtendedLifetime(lister) { RunLoop.main.run() }
-}
-
 // MARK: - Process
 
-// No UIApplication and no scenes: UIKit would open a window for the first scene, and nothing here needs one (HomeKit
-// only needs the entitlement and a run loop). Info.plist has LSBackgroundOnly, so there is no Dock icon or menu bar either.
-// Without this flag macOS may throttle the timers of an app with no visible window.
-let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Watching HomeKit smoke and CO sensors")
-let socketPath = defaultSocketPath()
-let link = Link(path: socketPath)
-let watcher = Watcher(link: link)
-link.start()
-err("HouseBridgeHomeKit started; sending to \(socketPath)")
+// homed refuses every HomeKit read and notification from a process it classifies as "background" ("Handler does not
+// support background access", reported as HMErrorDomain 80 "Missing entitlement"). A faceless LSBackgroundOnly app with no
+// scene is exactly that, so this is a normal UIKit app with one small window, like HouseBridgeProbe (which reads fine).
+// LSUIElement keeps it out of the Dock and the app switcher.
+let listing = CommandLine.arguments.contains("--list")
+nonisolated(unsafe) var started: (link: Link, watcher: Watcher, activity: NSObjectProtocol)?
+nonisolated(unsafe) var lister: Lister?
 
-// HouseBridge starts this process and restarts it if needed, so when HouseBridge is gone for good there is nothing
-// left to watch for: quit (a reload takes a second or two, so allow a minute and a half). Started by hand before
-// HouseBridge, allow ten minutes for it to appear. `--stay` keeps it running regardless.
-if !CommandLine.arguments.contains("--stay") {
-    Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
-        let limit: TimeInterval = link.everConnected ? 90 : 600
-        if link.secondsSinceContact > limit { err("HouseBridge has been gone for \(Int(limit)) s; quitting"); exit(0) }
+func startWork() {
+    if listing {
+        lister = Lister()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { err("timed out waiting for HomeKit"); exit(2) }
+        return
+    }
+    // Without this flag macOS may throttle the timers of an app with a hidden window.
+    let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Watching HomeKit smoke and CO sensors")
+    let socketPath = defaultSocketPath()
+    let link = Link(path: socketPath)
+    let watcher = Watcher(link: link)
+    started = (link, watcher, activity)
+    link.start()
+    err("HouseBridgeHomeKit started; sending to \(socketPath)")
+
+    // HouseBridge starts this process and restarts it if needed, so when HouseBridge is gone for good there is nothing
+    // left to watch for: quit (a reload takes a second or two, so allow a minute and a half). Started by hand before
+    // HouseBridge, allow ten minutes for it to appear. `--stay` keeps it running regardless.
+    if !CommandLine.arguments.contains("--stay") {
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            let limit: TimeInterval = link.everConnected ? 90 : 600
+            if link.secondsSinceContact > limit { err("HouseBridge has been gone for \(Int(limit)) s; quitting"); exit(0) }
+        }
     }
 }
-RunLoop.main.run()
-withExtendedLifetime((activity, watcher)) {}
+
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let label = UILabel()
+        label.text = "HouseBridge is watching HomeKit sensors"
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 11)
+        let vc = UIViewController()
+        vc.view = label
+        windowScene.sizeRestrictions?.minimumSize = CGSize(width: 240, height: 30)
+        windowScene.sizeRestrictions?.maximumSize = CGSize(width: 240, height: 30)
+        windowScene.title = "HouseBridgeHomeKit"
+        window = UIWindow(windowScene: windowScene)
+        window?.rootViewController = vc
+        window?.makeKeyAndVisible()
+    }
+}
+
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        DispatchQueue.main.async { startWork() }
+        return true
+    }
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
+    }
+}
+
+UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
