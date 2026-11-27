@@ -20,6 +20,12 @@ final class ActionRouter: ActionExecutor, @unchecked Sendable {
 
     init(hue: ActionExecutor, log: @escaping @Sendable (LogEntry) -> Void) { self.hue = hue; self.log = log }
 
+    /// Switches Lutron power on, and waits for the bulbs behind it, before Hue is told to turn them on (`lutron: powers:`).
+    var powerGuard: PowerGuard?
+    var lightsConnected: (@Sendable ([String]) async -> Bool)?
+    var lightsOn: (@Sendable ([String]) async -> Bool)?
+    var lightsStatus: (@Sendable ([String]) async -> String)?
+
     /// nil in dry-run, so a rehearsal never starts a Shortcut.
     var shortcuts: ShortcutRunner? {
         get { lock.withLock { _shortcuts } }
@@ -65,7 +71,18 @@ final class ActionRouter: ActionExecutor, @unchecked Sendable {
             }
             return try await bridge.setPlug(device, on: on, offAfter: offAfter)
         }
-        guard case .lutron(let device, let on, let offAfter) = action else { return try await hue.execute(action) }
+        guard case .lutron(let device, let on, let offAfter) = action else {
+            guard let guardian = powerGuard, let bridge = lutron else { return try await hue.execute(action) }
+            let connected = lightsConnected ?? { _ in true }
+            await guardian.ensure(for: action, lutron: bridge, lightsConnected: connected)
+            try await hue.execute(action)
+            // Then ask Hue whether the lights really are on; if not, power them again and repeat the command once.
+            if let lightsOn, let problem = await guardian.verify(action, lutron: bridge, lightsConnected: connected, lightsOn: lightsOn,
+                                                                 describe: lightsStatus ?? { _ in "" }, retry: { [hue] in try? await hue.execute($0) }) {
+                throw PowerGuardError(detail: problem)   // the engine logs it and retries scheduled rules after 1, 5 and 15 minutes
+            }
+            return
+        }
         guard let bridge = lutron else {
             log(LogEntry(category: "dry-run", message: "would run \(action)"))
             return
@@ -146,6 +163,9 @@ public final class Hub: @unchecked Sendable {
 
         // Hue (the output side)
         let executor: ActionExecutor
+        var lightsConnected: (@Sendable ([String]) async -> Bool)?
+        var lightsOn: (@Sendable ([String]) async -> Bool)?
+        var lightsStatus: (@Sendable ([String]) async -> String)?
         if dryRun {
             executor = DryRunExecutor(log: log)
             status(.hue, config.hue == nil ? .notConfigured : .connected("dry run"))
@@ -153,6 +173,9 @@ public final class Hub: @unchecked Sendable {
             if let creds = HueClient.load(from: paths.hueFile), creds.host == hue.host {
                 let client = HueClient(credentials: creds, hosts: hosts)
                 executor = HueActions(client: client)
+                lightsConnected = { names in (try? await client.lightsConnected(names)) ?? false }
+                lightsOn = { names in (try? await client.lightsOn(names)) ?? false }
+                lightsStatus = { names in await client.lightsStatus(names) }
                 if let defaults = config.lightDefaults {
                     let verifier = LightTemperatureVerifier(client: client, defaults: defaults, log: log)
                     tasks.append(Task { await verifier.run() })
@@ -196,6 +219,12 @@ public final class Hub: @unchecked Sendable {
         var lutronBridge: LutronBridge?
         let router = ActionRouter(hue: executor, log: log)
         if !dryRun { router.shortcuts = ShortcutRunner(log: log); router.music = MusicPlayer(log: log) }
+        if let powers = config.lutron?.powers, !powers.isEmpty {
+            router.powerGuard = PowerGuard(powers: powers, log: log)
+            router.lightsConnected = lightsConnected
+            router.lightsOn = lightsOn
+            router.lightsStatus = lightsStatus
+        }
         // Dry runs must not touch the real hold state.
         let relay = SwitchRelay()
         let snapshotRelay = SnapshotRelay()

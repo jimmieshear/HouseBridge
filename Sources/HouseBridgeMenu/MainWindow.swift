@@ -28,6 +28,8 @@ struct MainWindowView: View {
             log.padding(16)
         }
         .frame(minWidth: 820, minHeight: 620)
+        // If the window is shorter than its content, clip at the bottom: centred overflow pushed "CONNECTIONS" under the title bar.
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: Icon, status, buttons
@@ -121,24 +123,27 @@ struct MainWindowView: View {
         let groups = Dictionary(grouping: model.sensors.filter { $0.kind == "temperature" || $0.kind == "humidity" }, by: \.accessory)
             .values.sorted { ($0.first?.name.lowercased() ?? "") < ($1.first?.name.lowercased() ?? "") }
         return TimelineView(.periodic(from: .now, by: 30)) { context in
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 ForEach(groups.prefix(3), id: \.first?.accessory) { group in
                     let temperature = group.first { $0.kind == "temperature" }
                     let humidity = group.first { $0.kind == "humidity" }
                     let stale = model.sensorIsStale(group, now: context.date)
                     let color = Self.climateColor(temperature?.value)
-                    VStack(spacing: 1) {
+                    VStack(spacing: 0) {
                         if let t = temperature {
                             Text(String(format: "%.1f°F", t.value * 9 / 5 + 32))
-                                .font(.system(size: 30, weight: .semibold, design: .rounded)).foregroundStyle(color)
+                                .font(.system(size: 26, weight: .semibold, design: .rounded)).foregroundStyle(color)
                                 .help(String(format: "%.1f °C", t.value))
                         }
                         if let h = humidity {
-                            Text(String(format: "%.0f%% humidity", h.value))
-                                .font(.system(size: 17, weight: .medium, design: .rounded)).foregroundStyle(color)
+                            Label(String(format: "%.0f%%", h.value), systemImage: "humidity")
+                                .font(.system(size: 14, weight: .medium, design: .rounded)).foregroundStyle(color)
+                                .help("Relative humidity")
                         }
-                        Text(group[0].room.isEmpty ? group[0].name : "\(group[0].name) · \(group[0].room)")
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.center)
+                        // The name only, on one line; the room is in the tooltip (and in the Sensors list).
+                        Text(group[0].name)
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            .help(group[0].room.isEmpty ? group[0].name : "\(group[0].name) · \(group[0].room)")
                     }
                     .minimumScaleFactor(0.7)
                     .opacity(stale ? 0.45 : 1)

@@ -39,7 +39,22 @@ public struct Config: Sendable {
     public var homekitButtons: [String] { rules.compactMap { $0.enabled ? $0.homekitButton : nil } }
 }
 
+/// Hue bulbs that only get power through a Lutron switch (e.g. downlights behind a wall switch). While the switch is off
+/// they are unreachable, so a Hue command to turn them on does nothing; `PowerGuard` switches it on first.
+public struct LutronPower: Sendable, Equatable {
+    public var switchName: String
+    /// Hue light names behind the switch; their Zigbee connectivity says when power is really back.
+    public var lights: [String]
+    /// Hue rooms whose "on" actions (scenes, room targets) need this switch on as well.
+    public var rooms: [String] = []
+    /// Hue zones likewise (e.g. a zone holding just the porch bulb).
+    public var zones: [String] = []
+    /// How long to wait for the bulbs to reconnect after switching on, before sending the command anyway.
+    public var settleSeconds: Double = 30
+}
+
 public struct LutronConfig: Sendable {
+    public var powers: [LutronPower] = []
     public var host: String
     public var port: Int = 8081
     public var caPath: String
@@ -279,7 +294,7 @@ public enum ConfigLoader {
 
         var config = Config()
         if let l = try r.reader("lutron") {
-            try l.rejectUnknown(["host", "port", "certs_dir", "ca", "cert", "key"])
+            try l.rejectUnknown(["host", "port", "certs_dir", "ca", "cert", "key", "powers"])
             let found = try l.string("certs_dir").map { try discoverPEMs(in: resolve($0, base: baseDirectory), path: l.path + ".certs_dir") }
             func file(_ key: String, _ discovered: String?) throws -> String {
                 if let explicit = try l.string(key) { return resolve(explicit, base: baseDirectory) }
@@ -292,6 +307,21 @@ public enum ConfigLoader {
                                          caPath: try file("ca", found?.ca),
                                          certPath: try file("cert", found?.cert),
                                          keyPath: try file("key", found?.key))
+            if let value = l.map["powers"], case .array(let items) = value {
+                for (i, item) in items.enumerated() {
+                    guard case .map(let m) = item else { throw ConfigError(path: "\(l.path).powers[\(i)]", message: "must be a map") }
+                    let p = Reader(map: m, path: "\(l.path).powers[\(i)]")
+                    try p.rejectUnknown(["switch", "lights", "rooms", "zones", "settle_seconds"])
+                    let lights = try p.stringList("lights")
+                    if lights.isEmpty { throw ConfigError(path: p.path + ".lights", message: "list the Hue lights behind the switch (their connectivity says when power is back)") }
+                    let settle = try p.double("settle_seconds") ?? 30
+                    guard settle >= 0 else { throw ConfigError(path: p.path + ".settle_seconds", message: "must not be negative") }
+                    config.lutron?.powers.append(LutronPower(switchName: try p.requireString("switch"), lights: lights,
+                                                             rooms: try p.stringList("rooms"), zones: try p.stringList("zones"), settleSeconds: settle))
+                }
+            } else if l.map["powers"] != nil {
+                throw ConfigError(path: l.path + ".powers", message: "must be a list")
+            }
         }
         if let h = try r.reader("hue") {
             try h.rejectUnknown(["host"])

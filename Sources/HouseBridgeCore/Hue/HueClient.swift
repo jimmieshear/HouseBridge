@@ -167,6 +167,60 @@ public final class HueClient: @unchecked Sendable {
         }
     }
 
+    /// True when every named light is connected to the bridge (Zigbee status), i.e. it has power. A light that is not found counts as not connected.
+    public func lightsConnected(_ names: [String]) async throws -> Bool {
+        let lights = try await request("GET", "/resource/light")
+        let connectivity = try await request("GET", "/resource/zigbee_connectivity")
+        return HueClient.allConnected(names: names, lights: lights, connectivity: connectivity)
+    }
+
+    /// True when every named light is connected and Hue reports it on (what "the light is on" means after a command).
+    public func lightsOn(_ names: [String]) async throws -> Bool {
+        let lights = try await request("GET", "/resource/light")
+        let connectivity = try await request("GET", "/resource/zigbee_connectivity")
+        return HueClient.allOn(names: names, lights: lights, connectivity: connectivity)
+    }
+
+    /// What Hue reports for each light, for log lines: "Front Porch: connected, on".
+    public func lightsStatus(_ names: [String]) async -> String {
+        guard let lights = try? await request("GET", "/resource/light"),
+              let connectivity = try? await request("GET", "/resource/zigbee_connectivity") else { return "Hue did not answer" }
+        return HueClient.describe(names: names, lights: lights, connectivity: connectivity)
+    }
+
+    static func describe(names: [String], lights: [JSON], connectivity: [JSON]) -> String {
+        var status: [String: String] = [:]
+        for c in connectivity {
+            if let owner = (c["owner"] as? JSON)?["rid"] as? String, let s = c["status"] as? String { status[owner] = s }
+        }
+        return names.map { name in
+            guard let light = lights.first(where: { (($0["metadata"] as? JSON)?["name"] as? String)?.lowercased() == name.lowercased() }) else { return "\(name): not found in Hue" }
+            let owner = (light["owner"] as? JSON)?["rid"] as? String
+            let on = (light["on"] as? JSON)?["on"] as? Bool
+            return "\(name): \(owner.flatMap { status[$0] } ?? "connectivity unknown"), \(on.map { $0 ? "on" : "off" } ?? "state unknown")"
+        }.joined(separator: "; ")
+    }
+
+    static func allOn(names: [String], lights: [JSON], connectivity: [JSON]) -> Bool {
+        guard allConnected(names: names, lights: lights, connectivity: connectivity) else { return false }
+        return names.allSatisfy { name in
+            lights.first(where: { (($0["metadata"] as? JSON)?["name"] as? String)?.lowercased() == name.lowercased() })
+                .flatMap { ($0["on"] as? JSON)?["on"] as? Bool } == true
+        }
+    }
+
+    static func allConnected(names: [String], lights: [JSON], connectivity: [JSON]) -> Bool {
+        var status: [String: String] = [:]   // owner (device) id → status
+        for c in connectivity {
+            if let owner = (c["owner"] as? JSON)?["rid"] as? String, let s = c["status"] as? String { status[owner] = s }
+        }
+        return names.allSatisfy { name in
+            guard let light = lights.first(where: { (($0["metadata"] as? JSON)?["name"] as? String)?.lowercased() == name.lowercased() }),
+                  let owner = (light["owner"] as? JSON)?["rid"] as? String else { return false }
+            return status[owner] == "connected"
+        }
+    }
+
     /// Ids of the rooms and zones that currently have a scene recalled: a regular scene, or a smart scene (Natural light
     /// and other time-based ones, which move the lights through the day by themselves and must not be fought).
     public func activeSceneGroups() async throws -> Set<String> {

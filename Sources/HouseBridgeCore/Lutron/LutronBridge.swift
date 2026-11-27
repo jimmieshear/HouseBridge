@@ -261,6 +261,20 @@ public final class LutronBridge: @unchecked Sendable {
         outLock.withLock { offTimers[zone] = timer }
     }
 
+    /// Asks the bridge (not a cache) whether a switch/dimmer is on. nil when the reply has no level.
+    public func isOn(_ device: String) async throws -> Bool? {
+        let wanted = device.lowercased()
+        let (conn, candidates) = outLock.withLock { (liveConnection, switchDevices) }
+        guard let conn else { throw LutronError.notConnected }
+        guard let target = candidates.first(where: { [$0.fullName, $0.name, $0.href, $0.model].contains { $0.lowercased() == wanted } }),
+              let zone = target.zoneHref else {
+            throw LutronError.unknownSwitch(device, available: candidates.map(\.fullName).sorted())
+        }
+        let response = try await conn.request("ReadRequest", "\(zone)/status")
+        guard let status = (response["Body"] as? JSON)?["ZoneStatus"] as? JSON else { return nil }
+        return zoneIsOn(status)
+    }
+
     /// Cancels pending `off_after_seconds` timers for these switches (names as in rules), leaving their state as is.
     public func cancelOffTimers(for devices: [String]) {
         let wanted = Set(devices.map { $0.lowercased() })
