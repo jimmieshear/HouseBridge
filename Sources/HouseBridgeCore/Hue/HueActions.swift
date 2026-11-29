@@ -14,14 +14,12 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
     public func execute(_ action: Action) async throws {
         switch action {
         case .light(let target, let state):
-            for (type, id) in try await resolve(target) {
-                try await put(type, id, HueActions.body(for: state))
-            }
+            try await eachTarget(target) { type, id in try await self.put(type, id, HueActions.body(for: state)) }
         case .toggle(let target):
-            for (type, id) in try await resolve(target) {
-                let current = try await client.request("GET", "/resource/\(type)/\(id)").first
+            try await eachTarget(target) { type, id in
+                let current = try await self.client.request("GET", "/resource/\(type)/\(id)").first
                 let isOn = ((current?["on"] as? JSON)?["on"] as? Bool) ?? false
-                try await put(type, id, ["on": ["on": !isOn]])
+                try await self.put(type, id, ["on": ["on": !isOn]])
             }
         case .scene(let name, let room, let zone, let brightness):
             let inv = try await client.inventory()
@@ -43,7 +41,7 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
                 "action": delta >= 0 ? "up" : "down",
                 "brightness_delta": abs(delta),
             ]]
-            for (type, id) in try await resolve(target) { try await put(type, id, body) }
+            try await eachTarget(target) { type, id in try await self.put(type, id, body) }
         case .holiday(let step):
             try await holiday(step)
         case .alarm(let step):
@@ -186,6 +184,16 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
               let scene = inGroup.first(where: { $0.name.lowercased() == target.lowercased() }) else { return }
         cycleLock.withLock { lastCycled[group.lowercased()] = scene.name }
         try await put("scene", scene.id, ["recall": ["action": "active"]])
+    }
+
+    /// Runs `body` for every light/room/zone in the target. One unreachable bulb must not stop the others, so every one is
+    /// tried and the first failure is rethrown afterwards (the rule still counts as failed and is retried).
+    private func eachTarget(_ target: HueTarget, _ body: (String, String) async throws -> Void) async throws {
+        var firstError: Error?
+        for (type, id) in try await resolve(target) {
+            do { try await body(type, id) } catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
     }
 
     private func put(_ type: String, _ id: String, _ body: JSON) async throws {

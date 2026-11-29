@@ -2,7 +2,8 @@
 // quality) and forwards every reading to HouseBridge over a Unix socket, one JSON object per line. HomeKit only exists
 // in the iOS SDK, so HouseBridge itself (a SwiftPM app) cannot read it; this is the bridge between the two.
 //
-// It only reads; it never writes to an accessory. Build with scripts/build-homekit-helper.sh (needs the HomeKit
+// It reads sensors, and on a {"t":"thermostat"} line from HouseBridge it sets one thermostat's mode (the only thing it
+// ever writes). Build with scripts/build-homekit-helper.sh (needs the HomeKit
 // entitlement, so a developer profile). Run it where HouseBridge runs and add it to Login Items.
 //
 //   HouseBridgeHomeKit.app/Contents/MacOS/HouseBridgeHomeKit [--socket /path/to/sensors.sock]
@@ -11,6 +12,9 @@
 //   {"t":"hello","helper":"HouseBridgeHomeKit","version":1}
 //   {"t":"reading","id":<accessory uuid>,"home":..,"name":..,"room":..,"kind":"smoke|co|temperature|humidity|air_quality|pm25|voc|co2",
 //    "value":<number>,"reachable":<bool>,"ts":<unix seconds>}
+// Lines received (HouseBridge: Sources/HouseBridgeCore/Climate/Thermostat.swift), answered with a result line:
+//   {"t":"thermostat","id":<string>,"name":<accessory name>,"mode":"off|heat","target_c":<number, heat only>}
+//   {"t":"result","id":<same id>,"ok":<bool>,"detail":<string>}
 import Foundation
 import HomeKit
 import UIKit
@@ -28,6 +32,9 @@ final class Link: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var timer: DispatchSourceTimer?
     var onConnect: (@Sendable () -> Void)?
+    /// Lines HouseBridge sends us (commands), parsed; called on the link queue.
+    var onCommand: (@Sendable ([String: Any]) -> Void)?
+    private var inbox = Data()
     /// When HouseBridge was last connected (or we started): lets the app quit once HouseBridge is gone for good.
     private(set) var lastContact = Date()
     private(set) var everConnected = false
@@ -59,12 +66,21 @@ final class Link: @unchecked Sendable {
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         fd = s
         lastContact = Date(); everConnected = true
-        // HouseBridge never talks back; a read of 0 bytes is how we learn it went away.
+        // HouseBridge sends command lines; a read of 0 bytes is also how we learn it went away.
+        inbox = Data()
         let source = DispatchSource.makeReadSource(fileDescriptor: s, queue: queue)
         source.setEventHandler { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 256)
+            var buf = [UInt8](repeating: 0, count: 4096)
             let n = read(s, &buf, buf.count)
-            if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) { self?.disconnect() }
+            if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) { self?.disconnect(); return }
+            guard n > 0, let self else { return }
+            self.inbox.append(contentsOf: buf[0..<n])
+            while let newline = self.inbox.firstIndex(of: 0x0A) {
+                let lineData = self.inbox[self.inbox.startIndex..<newline]
+                self.inbox.removeSubrange(self.inbox.startIndex...newline)
+                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] { self.onCommand?(obj) }
+            }
+            if self.inbox.count > 100_000 { self.inbox = Data() }
         }
         readSource = source
         source.resume()
@@ -125,6 +141,10 @@ final class Watcher: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAccessor
         super.init()
         manager.delegate = self
         link.onConnect = { [weak self] in DispatchQueue.main.async { self?.sendAll() } }
+        link.onCommand = { [weak self] obj in
+            guard obj["t"] as? String == "thermostat" else { return }
+            Task { @MainActor in await self?.setThermostat(obj) }
+        }
         // Notifications are the fast path (smoke must arrive at once); this is the safety net for accessories whose
         // notifications lapse, and it lets HouseBridge's window show a fresh "updated" time.
         Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.refreshAll() }
@@ -202,6 +222,47 @@ final class Watcher: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAccessor
                 }
             }
             for item in items { emit(item) }
+        }
+    }
+
+    /// Sets a thermostat's mode: off, or heat with a target temperature, then reads the mode back to confirm. Answers
+    /// HouseBridge with a result line either way.
+    @MainActor private func setThermostat(_ command: [String: Any]) async {
+        let id = command["id"] as? String ?? ""
+        func answer(_ ok: Bool, _ detail: String) {
+            err("thermostat \(command["name"] as? String ?? "?"): \(ok ? "ok" : "FAILED") \(detail)")
+            link.send(["t": "result", "id": id, "ok": ok, "detail": detail])
+        }
+        guard let name = command["name"] as? String, let mode = command["mode"] as? String, ["off", "heat"].contains(mode) else {
+            return answer(false, "malformed command")
+        }
+        let matches = manager.homes.flatMap { $0.accessories }.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        guard let accessory = matches.first else { return answer(false, "no HomeKit accessory named '\(name)'") }
+        guard accessory.isReachable else { return answer(false, "'\(name)' is not reachable") }
+        guard let service = accessory.services.first(where: { $0.serviceType == HMServiceTypeThermostat }),
+              let modeCharacteristic = service.characteristics.first(where: { $0.characteristicType == HMCharacteristicTypeTargetHeatingCooling }) else {
+            return answer(false, "'\(name)' has no thermostat service")
+        }
+        do {
+            if mode == "heat" {
+                guard let target = (command["target_c"] as? NSNumber)?.doubleValue,
+                      let targetCharacteristic = service.characteristics.first(where: { $0.characteristicType == HMCharacteristicTypeTargetTemperature }) else {
+                    return answer(false, "no target temperature")
+                }
+                // Stay inside what the thermostat accepts, on its step.
+                var value = target
+                if let lo = targetCharacteristic.metadata?.minimumValue?.doubleValue { value = max(value, lo) }
+                if let hi = targetCharacteristic.metadata?.maximumValue?.doubleValue { value = min(value, hi) }
+                if let step = targetCharacteristic.metadata?.stepValue?.doubleValue, step > 0 { value = (value / step).rounded() * step }
+                try await targetCharacteristic.writeValue(NSNumber(value: value))
+            }
+            let wanted = mode == "off" ? 0 : 1   // HMCharacteristicValueHeatingCooling: off, heat
+            try await modeCharacteristic.writeValue(NSNumber(value: wanted))
+            try await modeCharacteristic.readValue()
+            let now = (modeCharacteristic.value as? NSNumber)?.intValue
+            answer(now == wanted, now == wanted ? "mode is \(mode)" : "wrote \(mode) but the thermostat reports mode \(now.map(String.init) ?? "nil")")
+        } catch {
+            answer(false, "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)")
         }
     }
 

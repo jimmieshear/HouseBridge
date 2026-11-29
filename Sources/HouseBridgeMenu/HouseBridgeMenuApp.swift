@@ -155,6 +155,7 @@ final class AppModel: ObservableObject {
 
     /// Runs a scheduled rule right now; it stays in place until the schedule next changes those devices.
     func runNow(_ ruleName: String) { hub?.runRuleNow(ruleName) }
+    func restartHelper() { hub?.restartHelper() }
 
     func quit() { hub?.stop(); NSApplication.shared.terminate(nil) }
 }

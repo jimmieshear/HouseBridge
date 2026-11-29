@@ -98,4 +98,49 @@ final class ManualOverrideTests: XCTestCase {
         XCTAssertTrue(exec.calls.isEmpty)
         await engine.stop()
     }
+
+    func testScheduledRuleThatRanIsNotReplayedAfterARestart() async throws {
+        // The 23:00-off case: it fired on time, someone turned the lights on by hand, then the config was reloaded.
+        let store = tempStore(), exec = Recorder()
+        let first = RuleEngine(config: try config(), executor: exec, overrideStore: store, now: { self.fixedNow }, log: { _ in })
+        await first.start()
+        await first.handle(TriggerEvent(source: .clock, device: "clock", input: "\(hhmm(plusHours: -1))", kind: "fire"))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(exec.calls, ["Outdoor=off"])
+        await first.stop()
+
+        let second = RuleEngine(config: try config(), executor: exec, overrideStore: store, now: { self.fixedNow }, log: { _ in })
+        await second.start()
+        await second.catchUp(reason: "startup")
+        XCTAssertEqual(exec.calls, ["Outdoor=off"], "not applied a second time")
+        await second.stop()
+    }
+
+    func testScheduledRuleThatFailedIsStillCaughtUp() async throws {
+        let store = tempStore(), exec = Recorder(failures: 1)
+        let first = RuleEngine(config: try config(), executor: exec, overrideStore: store, now: { self.fixedNow },
+                               retryDelays: [100], log: { _ in })
+        await first.start()
+        await first.handle(TriggerEvent(source: .clock, device: "clock", input: "\(hhmm(plusHours: -1))", kind: "fire"))
+        try await Task.sleep(for: .milliseconds(100))
+        await first.stop()
+
+        let second = RuleEngine(config: try config(), executor: exec, overrideStore: store, now: { self.fixedNow }, log: { _ in })
+        await second.start()
+        await second.catchUp(reason: "startup")
+        XCTAssertEqual(exec.calls, ["Outdoor=off", "Outdoor=off"], "a failed run leaves no stamp, so catch-up still applies it")
+        await second.stop()
+    }
+
+    func testCatchUpAppliesOnceAcrossRestarts() async throws {
+        // Reload twice: the first applies the missed "off" (and remembers it), the second leaves the device alone.
+        let store = tempStore(), exec = Recorder()
+        for _ in 0..<3 {
+            let engine = RuleEngine(config: try config(), executor: exec, overrideStore: store, now: { self.fixedNow }, log: { _ in })
+            await engine.start()
+            await engine.catchUp(reason: "startup")
+            await engine.stop()
+        }
+        XCTAssertEqual(exec.calls, ["Outdoor=off"])
+    }
 }

@@ -140,11 +140,42 @@ public final class HueClient: @unchecked Sendable {
             // even 200 with the reasons in "errors"; without this check the rule looks as if it worked.
             if method != "GET", let errors = object?["errors"] as? [JSON], !errors.isEmpty {
                 let reasons = errors.compactMap { $0["description"] as? String }.joined(separator: "; ")
-                throw HueError.http(HTTPFailure(status: status, body: "\(method) \(path): Hue refused: \(reasons.isEmpty ? String(decoding: data, as: UTF8.self) : reasons)"))
+                let names = cachedNames()
+                let what = HueClient.readable(path: path, names: names)
+                throw HueError.http(HTTPFailure(status: status, body: "\(method) \(what): Hue refused: \(HueClient.readable(reasons.isEmpty ? String(decoding: data, as: UTF8.self) : reasons, names: names))"))
             }
             return object?["data"] as? [JSON] ?? []
         }
         throw HueError.http(HTTPFailure(status: 429, body: "Too Many Requests"))   // not reached; the last attempt throws above
+    }
+
+    // MARK: Names in messages
+
+    /// id → name for every light, room, zone (and its grouped light) and scene of the last inventory, so error text can say
+    /// "‘Hue outdoor wall 1’" instead of "5d874749-ccad-41b2-89a7-66706fa32994". Empty before the first inventory.
+    func cachedNames() -> [String: String] {
+        guard let inv = lock.withLock({ cache }) else { return [:] }
+        var names: [String: String] = [:]
+        for item in inv.lights + inv.rooms + inv.zones {
+            names[item.id] = item.name
+            if let g = item.groupedLightId { names[g] = item.name }
+        }
+        for scene in inv.scenes { names[scene.id] = scene.name }
+        return names
+    }
+
+    /// Replaces every known id in `text` with ‘name’.
+    static func readable(_ text: String, names: [String: String]) -> String {
+        var out = text
+        for (id, name) in names where out.contains(id) { out = out.replacingOccurrences(of: id, with: "‘\(name)’") }
+        return out
+    }
+
+    /// "/resource/light/<id>" → "light ‘Name’"; any other path is returned as is.
+    static func readable(path: String, names: [String: String]) -> String {
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count == 3, parts[0] == "resource", let name = names[parts[2]] else { return path }
+        return "\(parts[1].replacingOccurrences(of: "_", with: " ")) ‘\(name)’"
     }
 
     // MARK: State

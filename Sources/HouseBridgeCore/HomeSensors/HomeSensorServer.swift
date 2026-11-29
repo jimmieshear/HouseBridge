@@ -77,6 +77,26 @@ public final class HomeSensorServer: @unchecked Sendable {
         }
     }
 
+    /// Sends one line to every connected helper (commands such as a thermostat change). False when none is connected.
+    /// Blocks on the server queue, so never call it from `onLine`.
+    @discardableResult
+    func send(line: String) -> Bool {
+        let bytes = Array((line + "\n").utf8)
+        return queue.sync {
+            var sentToAny = false
+            for fd in clients.keys {
+                var sent = 0
+                while sent < bytes.count {
+                    let n = bytes.withUnsafeBytes { Foundation.write(fd, $0.baseAddress! + sent, bytes.count - sent) }
+                    if n <= 0 { if errno == EINTR { continue }; break }   // a stuck or dead client: the read side will drop it
+                    sent += n
+                }
+                if sent == bytes.count { sentToAny = true }
+            }
+            return sentToAny
+        }
+    }
+
     private func accept() {
         let fd = Foundation.accept(listener, nil, nil)
         guard fd >= 0 else { return }

@@ -92,8 +92,8 @@ final class SkipTests: XCTestCase {
         await engine.handle(clockEvent(config, rule: "plug on", at: due))
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(exec.calls, ["Outdoor=on"])
-        await engine.catchUp(reason: "wake")   // and catch-up is back to normal: the past "off" applies
-        XCTAssertEqual(exec.calls, ["Outdoor=on", "Outdoor=off"])
+        await engine.catchUp(reason: "wake")   // "on" just ran, so the older past "off" is not replayed over it
+        XCTAssertEqual(exec.calls, ["Outdoor=on"])
         await engine.stop()
     }
 

@@ -166,6 +166,7 @@ public final class Hub: @unchecked Sendable {
         var lightsConnected: (@Sendable ([String]) async -> Bool)?
         var lightsOn: (@Sendable ([String]) async -> Bool)?
         var lightsStatus: (@Sendable ([String]) async -> String)?
+        var groupMembers: (@Sendable () async -> [String: [String]])?
         if dryRun {
             executor = DryRunExecutor(log: log)
             status(.hue, config.hue == nil ? .notConfigured : .connected("dry run"))
@@ -176,6 +177,15 @@ public final class Hub: @unchecked Sendable {
                 lightsConnected = { names in (try? await client.lightsConnected(names)) ?? false }
                 lightsOn = { names in (try? await client.lightsOn(names)) ?? false }
                 lightsStatus = { names in await client.lightsStatus(names) }
+                // Room/zone -> light keys from the cached inventory (names as the rules write them, lowercased).
+                groupMembers = {
+                    guard let inv = try? await client.inventory() else { return [:] }
+                    let lightName = Dictionary(inv.lights.map { ($0.id, $0.name.lowercased()) }, uniquingKeysWith: { a, _ in a })
+                    var out: [String: [String]] = [:]
+                    for room in inv.rooms { out["room:" + room.name.lowercased()] = room.lightIds.compactMap { lightName[$0] }.map { "light:" + $0 } }
+                    for zone in inv.zones { out["zone:" + zone.name.lowercased()] = zone.lightIds.compactMap { lightName[$0] }.map { "light:" + $0 } }
+                    return out
+                }
                 if let defaults = config.lightDefaults {
                     let verifier = LightTemperatureVerifier(client: client, defaults: defaults, log: log)
                     tasks.append(Task { await verifier.run() })
@@ -235,7 +245,7 @@ public final class Hub: @unchecked Sendable {
                                 onSwitch: { relay.set($0, $1) },
                                 cancelLutronTimers: { [weak router] in router?.lutron?.cancelOffTimers(for: $0) },
                                 cancelPlugTimers: { [weak router] in router?.kasa?.cancelOffTimers(for: $0) },
-                                catchUpOnStart: dryRun ? nil : 5, log: log)
+                                catchUpOnStart: dryRun ? nil : 5, groupMembers: groupMembers, log: log)
         self.engine = engine
         Task { await engine.start() }
 
@@ -327,10 +337,16 @@ public final class Hub: @unchecked Sendable {
         // Smoke/CO alarms and readings. HomeKit accessories come from the HouseBridgeHomeKit helper (HomeKit is not
         // reachable from here directly); UniFi Protect sensors are read straight from the console, below.
         var sensorStore: SensorStore?
+        let helperSender = HelperLineSender()
+        var thermostats: ThermostatController?
         let helperConnected = LockedBool()   // is the HomeKit helper connected (true when none is needed)
         if let sensors = config.homeSensors {
             let store = SensorStore(config: sensors)
             sensorStore = store
+            if !config.thermostats.isEmpty, !dryRun, let location = config.location {
+                thermostats = ThermostatController(configs: config.thermostats, location: location, store: store, sender: helperSender, log: log)
+            }
+            let thermostatController = thermostats
             let sink = sensorSink
             helperConnected.value = !sensors.needsHelper
             if !sensors.needsHelper {
@@ -339,6 +355,7 @@ public final class Hub: @unchecked Sendable {
                 status(.sensors, .notConfigured)   // a rehearsal must not take the socket from the running app
             } else {
                 let server = HomeSensorServer(path: paths.sensorsSocket.path, onLine: { line in
+                    thermostatController?.handle(line: line)
                     let result = store.ingest(line: line)
                     for event in result.events {
                         log(LogEntry(level: .warning, category: "sensors", message: "\(event.summary)"))
@@ -358,6 +375,8 @@ public final class Hub: @unchecked Sendable {
                 do {
                     try server.start()
                     sensorServer = server
+                    helperSender.attach(server)
+                    if let thermostatController { tasks.append(Task { await thermostatController.run() }) }
                     status(.sensors, .disconnected("waiting for the HouseBridgeHomeKit helper"))
                     let launcher = HomeKitHelperLauncher(log: log, helperLog: paths.logsDirectory.appendingPathComponent("homekit-helper.log"))
                     tasks.append(Task { await launcher.keepRunning(isConnected: { helperConnected.value }) })
@@ -395,6 +414,14 @@ public final class Hub: @unchecked Sendable {
         } else {
             status(.unifi, .notConfigured)
         }
+    }
+
+    /// Quits and restarts the HomeKit helper (the window's "Restart Helper" button). Does nothing in a dry run or when
+    /// no HomeKit accessory is listed under `home_sensors:`.
+    public func restartHelper() {
+        guard !dryRun, config.homeSensors?.needsHelper == true else { return }
+        let launcher = HomeKitHelperLauncher(log: logSink, helperLog: paths.logsDirectory.appendingPathComponent("homekit-helper.log"))
+        DispatchQueue.global().async { launcher.restart() }
     }
 
     /// "Run now" for a scheduled rule (see `RuleEngine.runNow`).

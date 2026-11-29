@@ -138,6 +138,9 @@ public actor RuleEngine {
     private let cancelPlugTimers: @Sendable ([String]) -> Void
     private let now: @Sendable () -> Date
     private let catchUpOnStart: TimeInterval?
+    /// Which lights are in each room or zone (`"room:bedroom"` -> `["light:bedroomhallway", ...]`), for catch-up: a rule
+    /// on a room and a rule on one of its lights compete for the same light. Nil or empty: they are treated as unrelated.
+    private let groupMembers: (@Sendable () async -> [String: [String]])?
     private let retryDelays: [TimeInterval]
     private var retryTask: Task<Void, Never>?
     private var retryKeys = Set<String>()
@@ -155,9 +158,11 @@ public actor RuleEngine {
                 cancelPlugTimers: @escaping @Sendable ([String]) -> Void = { _ in },
                 now: @escaping @Sendable () -> Date = { Date() },
                 catchUpOnStart: TimeInterval? = nil,
+                groupMembers: (@Sendable () async -> [String: [String]])? = nil,
                 retryDelays: [TimeInterval] = RuleEngine.defaultRetryDelays,
                 log: @escaping @Sendable (LogEntry) -> Void) {
         self.catchUpOnStart = catchUpOnStart
+        self.groupMembers = groupMembers
         self.retryDelays = retryDelays
         self.config = config
         self.executor = executor
@@ -519,6 +524,7 @@ public actor RuleEngine {
                         continue
                     }
                     try await RuleEngine.run(action, executor: executor, log: log)
+                    if isScheduled, !manual { await self?.markApplied(action.targets.keys) }
                 } catch {
                     log(LogEntry(level: .error, category: "rules", message: "‘\(name)’ action failed: \(error)"))
                     // A scheduled change that did not happen is tried again, not forgotten until the next occurrence.
@@ -529,6 +535,15 @@ public actor RuleEngine {
             }
         }
         _ = task
+    }
+
+    /// A scheduled rule just ran fine on these devices, so catch-up must not replay it (or anything older) after a
+    /// restart or config reload: last night's 23:00 off would otherwise switch off lights someone turned on by hand
+    /// since. Same stamp as "run now"; the next scheduled time for the device is later, so it still takes over.
+    private func markApplied(_ keys: some Collection<String>) {
+        let stamp = now()
+        for key in keys { manualAt[key] = max(manualAt[key] ?? .distantPast, stamp) }
+        overrideStore?.save(manualAt)
     }
 
     // MARK: Run now (manual override)
@@ -559,7 +574,18 @@ public actor RuleEngine {
         }
         log(LogEntry(category: "rules", message: "Home.app button ‘\(rule.homekitButton ?? name)’ pressed"))
         runNow(rule.name)
+        // After runNow, which stamps "now"; skip() stamps the later scheduled time so catch-up cannot undo the button either.
+        for target in rule.skipNext {
+            guard let r = config.rules.first(where: { $0.name == target && $0.enabled }),
+                  let next = r.trigger.schedule?.next(after: now(), location: config.location),
+                  next.timeIntervalSince(now()) <= RuleEngine.skipNextHorizon else { continue }
+            skip(target, at: next)
+        }
     }
+
+    /// A button's `skip_next:` only skips an occurrence due within this long (pressed after the rule ran tonight, the
+    /// next one is tomorrow's and stays).
+    static let skipNextHorizon: TimeInterval = 16 * 3600
 
     /// "Skip" from the window: this one occurrence of a scheduled rule does not run. Its devices are also marked as
     /// settled up to that time, so catch-up (wake, restart) does not apply the skipped change late. Later occurrences
@@ -600,8 +626,14 @@ public actor RuleEngine {
     /// Per device the most recent due rule wins, and only if it is a steady state (not `off_after_seconds`, toggles,
     /// dimming). Rules paused by an active presence hold are skipped. `only` limits it to those device keys (retries).
     func catchUp(reason: String, only: Set<String>? = nil, attempt: Int = 0) async {
-        struct Candidate { var at: Date; var rule: String; var action: Action; var steady: Bool }
+        struct Candidate { var at: Date; var rule: String; var action: Action; var steady: Bool; var own: Set<String> }
         let current = now()
+        // A room's rule also decides its lights, and a light's rule also decides its rooms: "Bedroom on before sunset"
+        // (room) at 16:20 outranks "lamps off" (lights) from 23:05 last night, which must not be replayed at 16:29.
+        let members = await groupMembers?() ?? [:]
+        var groupsOf: [String: [String]] = [:]
+        for (group, lights) in members { for light in lights { groupsOf[light, default: []].append(group) } }
+        func related(_ key: String) -> [String] { (members[key] ?? []) + (groupsOf[key] ?? []) }
         var latest: [String: Candidate] = [:]
         for rule in config.rules where rule.enabled {
             guard let schedule = rule.trigger.schedule,
@@ -616,15 +648,17 @@ public actor RuleEngine {
                 case .lutron(_, _, let off), .plug(_, _, let off): steady = off == nil
                 default: steady = false
                 }
-                for key in action.targets.keys where only?.contains(key) ?? true {
+                let own = Set(action.targets.keys)
+                for key in own.union(own.flatMap(related)) where only?.contains(key) ?? true {
                     if let manual = manualAt[key], manual >= at { continue }   // set by hand since: the person's choice stands
                     if let existing = latest[key], existing.at > at { continue }
-                    latest[key] = Candidate(at: at, rule: rule.name, action: action, steady: steady)
+                    latest[key] = Candidate(at: at, rule: rule.name, action: action, steady: steady, own: own)
                 }
             }
         }
         var plan: [(at: Date, rule: String, action: Action, keys: [String])] = []
-        for (key, c) in latest.sorted(by: { ($0.value.at, $0.key) < ($1.value.at, $1.key) }) where c.steady {
+        // Only keys the action itself names are run (and retried); the related ones were just there to outrank older rules.
+        for (key, c) in latest.sorted(by: { ($0.value.at, $0.key) < ($1.value.at, $1.key) }) where c.steady && c.own.contains(key) {
             if let i = plan.firstIndex(where: { $0.rule == c.rule && "\($0.action)" == "\(c.action)" }) { plan[i].keys.append(key) }
             else { plan.append((c.at, c.rule, c.action, [key])) }
         }
@@ -632,7 +666,7 @@ public actor RuleEngine {
         var failed = Set<String>()
         for item in plan {
             log(LogEntry(category: "rules", message: "catch-up (\(reason)): ‘\(item.rule)’ was last due \(RuleEngine.format(item.at))"))
-            do { try await RuleEngine.run(item.action, executor: executor, log: log) }
+            do { try await RuleEngine.run(item.action, executor: executor, log: log); markApplied(item.keys) }
             catch {
                 log(LogEntry(level: .error, category: "rules", message: "catch-up ‘\(item.rule)’ failed: \(error)"))
                 failed.formUnion(item.keys)

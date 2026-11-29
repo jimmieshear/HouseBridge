@@ -71,6 +71,29 @@ struct HomeKitHelperLauncher {
         return "open exited \(process.terminationStatus)" + (text.isEmpty ? "" : ": \(text)")
     }
 
+    /// Quits the running helper (if any) and starts it again at once, for the window's "Restart Helper" button: a helper
+    /// stuck without HomeKit, or an old build left running after HouseBridge was replaced. Blocking; call off the main
+    /// thread. The socket reconnect makes it send every reading again.
+    func restart() {
+        guard let url = HomeKitHelperLauncher.helperURL() else {
+            log(LogEntry(level: .warning, category: "sensors", message: "cannot restart the helper: it is not inside this app"))
+            return
+        }
+        log(LogEntry(category: "sensors", message: "restarting the HouseBridgeHomeKit helper"))
+        let kill = Process()
+        kill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        kill.arguments = ["-x", "HouseBridgeHomeKit"]
+        try? kill.run(); kill.waitUntilExit()
+        for _ in 0..<50 where HomeKitHelperLauncher.isRunning() { Thread.sleep(forTimeInterval: 0.1) }
+        if HomeKitHelperLauncher.isRunning() {
+            log(LogEntry(level: .error, category: "sensors", message: "the helper did not quit within 5 s; not starting a second one"))
+            return
+        }
+        if let openFailure = launch(url), let failure = launchDirectly(url) {
+            log(LogEntry(level: .error, category: "sensors", message: "could not start the helper: \(openFailure); directly: \(failure)"))
+        }
+    }
+
     /// Every 30 seconds without a connected helper, start it. Logs once per outage, not per attempt.
     func keepRunning(isConnected: @Sendable () -> Bool) async {
         guard let url = HomeKitHelperLauncher.helperURL() else {

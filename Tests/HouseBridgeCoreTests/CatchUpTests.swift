@@ -109,4 +109,61 @@ final class CatchUpTests: XCTestCase {
         XCTAssertEqual(exec.calls, ["Outdoor=off"])
         await engine.stop()
     }
+
+    // MARK: Rooms vs their lights
+
+    private final class Recorder: ActionExecutor, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _calls: [String] = []
+        var calls: [String] { lock.withLock { _calls } }
+        func execute(_ action: Action) async throws {
+            guard case .light(let t, let state) = action else { return }
+            lock.withLock { _calls.append((t.rooms + t.lights).joined(separator: ",") + "=" + (state.on == true ? "on" : "off")) }
+        }
+    }
+
+    private func roomConfig(_ clock: Clock, roomAt: Int, lampsAt: Int) throws -> Config {
+        try ConfigLoader.parse("""
+        hue: { host: 2.2.2.2 }
+        rules:
+          - name: room on
+            when: { at: "\(hhmm(clock.date, plusHours: roomAt))" }
+            then: [{ action: light, room: Bedroom, on: true }]
+          - name: lamps off
+            when: { at: "\(hhmm(clock.date, plusHours: lampsAt))" }
+            then: [{ action: light, light: [Lamp, Hallway], on: false }]
+        """)
+    }
+
+    private let bedroom: @Sendable () async -> [String: [String]] = { ["room:bedroom": ["light:lamp", "light:hallway"]] }
+
+    func testRoomRuleOutranksOlderRuleOnItsLights() async throws {
+        // Last night's lamps-off (23:05) must not be replayed after today's room-on (before sunset).
+        let clock = Clock(), exec = Recorder()
+        let engine = RuleEngine(config: try roomConfig(clock, roomAt: -2, lampsAt: -5), executor: exec, now: { clock.date },
+                                groupMembers: bedroom, log: { _ in })
+        await engine.start()
+        await engine.catchUp(reason: "test")
+        XCTAssertEqual(exec.calls, ["Bedroom=on"])
+        await engine.stop()
+    }
+
+    func testLightRuleOutranksOlderRoomRule() async throws {
+        let clock = Clock(), exec = Recorder()
+        let engine = RuleEngine(config: try roomConfig(clock, roomAt: -5, lampsAt: -2), executor: exec, now: { clock.date },
+                                groupMembers: bedroom, log: { _ in })
+        await engine.start()
+        await engine.catchUp(reason: "test")
+        XCTAssertEqual(exec.calls, ["Lamp,Hallway=off"])
+        await engine.stop()
+    }
+
+    func testWithoutMembershipRulesAreUnrelated() async throws {
+        let clock = Clock(), exec = Recorder()
+        let engine = RuleEngine(config: try roomConfig(clock, roomAt: -2, lampsAt: -5), executor: exec, now: { clock.date }, log: { _ in })
+        await engine.start()
+        await engine.catchUp(reason: "test")
+        XCTAssertEqual(Set(exec.calls), ["Bedroom=on", "Lamp,Hallway=off"], "the old behaviour when the Hue inventory is unknown")
+        await engine.stop()
+    }
 }

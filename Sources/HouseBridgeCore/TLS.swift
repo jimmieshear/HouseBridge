@@ -106,7 +106,7 @@ public struct HTTPFailure: Error, CustomStringConvertible {
            let close = body.range(of: "</title>", options: .caseInsensitive, range: open.upperBound..<body.endIndex) {
             return String(body[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return String(body.prefix(200))
+        return String(body.prefix(400))
     }
     public var isRateLimited: Bool { status == 429 }
 }

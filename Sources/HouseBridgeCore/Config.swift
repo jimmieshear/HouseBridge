@@ -14,6 +14,8 @@ public struct Config: Sendable {
     public var homeSensors: HomeSensorsConfig?
     /// Where the house is; needed for `sunrise`/`sunset` schedules.
     public var location: GeoLocation?
+    /// Thermostats kept Off at night with a cold-weather heat guard; see `ThermostatPlanner`.
+    public var thermostats: [ThermostatConfig] = []
     public var presence: [PresenceHold] = []
     public var simulations: [Simulation] = []
     public var holidays: [Holiday] = []
@@ -172,6 +174,9 @@ public struct Rule: Sendable {
     /// Set on the rules made from `buttons:`: the Home.app button that runs this rule's actions when pressed. Such a rule
     /// has no real trigger (its `trigger` never matches an event).
     public var homekitButton: String?
+    /// `skip_next:` on a button: scheduled rules whose next occurrence (if within `RuleEngine.skipNextHorizon`) is skipped
+    /// when the button is pressed, e.g. a night light that must outlast the "off at 23:05" rule.
+    public var skipNext: [String] = []
     public var actions: [Action]
 }
 
@@ -290,7 +295,7 @@ public enum ConfigLoader {
         let root = try YAML.parse(text)
         guard case .map(let top) = root else { throw ConfigError(path: "", message: "top level must be a map") }
         let r = Reader(map: top, path: "")
-        try r.rejectUnknown(["lutron", "hue", "light_defaults", "unifi", "kasa", "homekit", "home_sensors", "location", "presence", "simulate", "holidays", "alarms", "timing", "rules", "buttons"])
+        try r.rejectUnknown(["lutron", "hue", "light_defaults", "unifi", "kasa", "homekit", "home_sensors", "thermostats", "location", "presence", "simulate", "holidays", "alarms", "timing", "rules", "buttons"])
 
         var config = Config()
         if let l = try r.reader("lutron") {
@@ -397,6 +402,13 @@ public enum ConfigLoader {
             guard (-180...180).contains(lon) else { throw ConfigError(path: l.path + ".longitude", message: "must be between -180 and 180 (west of Greenwich is negative)") }
             config.location = GeoLocation(latitude: lat, longitude: lon)
         }
+        if let p = top["thermostats"] {
+            guard case .array(let items) = p else { throw ConfigError(path: "thermostats", message: "must be a list") }
+            for (i, item) in items.enumerated() {
+                guard case .map(let m) = item else { throw ConfigError(path: "thermostats[\(i)]", message: "must be a map") }
+                config.thermostats.append(try parseThermostat(Reader(map: m, path: "thermostats[\(i)]")))
+            }
+        }
         if let p = top["presence"] {
             guard case .array(let items) = p else { throw ConfigError(path: "presence", message: "must be a list") }
             for (i, item) in items.enumerated() {
@@ -491,6 +503,14 @@ public enum ConfigLoader {
         if let sensors = config.homeSensors, !sensors.unifi.isEmpty, config.unifi == nil {
             throw ConfigError(path: "home_sensors.unifi", message: "reads UniFi Protect sensors, so it needs a 'unifi:' section")
         }
+        for t in config.thermostats {
+            guard let sensors = config.homeSensors, sensors.includes(t.name) else {
+                throw ConfigError(path: "thermostats", message: "'\(t.name)' needs to be listed under home_sensors: devices: (its temperature is the indoor reading, and the helper only reports listed accessories)")
+            }
+        }
+        if !config.thermostats.isEmpty && config.location == nil {
+            throw ConfigError(path: "thermostats", message: "needs a 'location:' section (latitude and longitude) to look up the outdoor temperature")
+        }
         if let kasa = config.kasa, config.homekit == nil, let plug = kasa.plugs.first(where: \.homekit) {
             throw ConfigError(path: "kasa.plugs", message: "plug '\(plug.name)' has 'homekit: true', which needs a 'homekit:' section")
         }
@@ -504,6 +524,11 @@ public enum ConfigLoader {
                 guard homekitNames.insert(button.lowercased()).inserted,
                       !config.rules.contains(where: { $0.homekitSwitch?.lowercased() == button.lowercased() }) else {
                     throw ConfigError(path: "buttons", message: "two Home.app switches or buttons are named '\(button)'")
+                }
+                for target in rule.skipNext {
+                    guard config.rules.contains(where: { $0.name == target && $0.homekitButton == nil && $0.trigger.schedule != nil }) else {
+                        throw ConfigError(path: "buttons", message: "button '\(button)': skip_next '\(target)' is not a rule with 'when: { at: … }'")
+                    }
                 }
                 continue
             }
@@ -702,7 +727,7 @@ public enum ConfigLoader {
     /// `buttons:` entry: a name and the actions to run when it is pressed in Home.app. Stored as a rule that no event can
     /// trigger, so pressing it goes through the same path as the window's "Run now".
     private static func parseButton(_ r: Reader) throws -> Rule {
-        try r.rejectUnknown(["name", "then"])
+        try r.rejectUnknown(["name", "skip_next", "then"])
         let name = try r.requireString("name")
         guard !name.isEmpty, name.count <= 64 else { throw ConfigError(path: r.path + ".name", message: "must be 1-64 characters") }
         guard case .array(let rawActions)? = r.map["then"], !rawActions.isEmpty else {
@@ -714,7 +739,7 @@ public enum ConfigLoader {
             actions.append(try parseAction(Reader(map: m, path: "\(r.path).then[\(i)]")))
         }
         let never = TriggerSpec(source: .homekit, device: "(Home.app button)", input: "button", kind: "press")
-        return Rule(name: "button: \(name)", enabled: true, trigger: never, homekitButton: name, actions: actions)
+        return Rule(name: "button: \(name)", enabled: true, trigger: never, homekitButton: name, skipNext: try r.stringList("skip_next"), actions: actions)
     }
 
     private static func parseRule(_ r: Reader) throws -> Rule {
@@ -858,6 +883,21 @@ public enum ConfigLoader {
             }
         }
         return nil
+    }
+
+    private static func parseThermostat(_ r: Reader) throws -> ThermostatConfig {
+        try r.rejectUnknown(["name", "off_at", "heat_below_f", "heat_to_f", "outdoor_below_f"])
+        var t = ThermostatConfig(name: try r.requireString("name"))
+        if let at = try r.string("off_at") {
+            guard let minutes = parseClock(at) else { throw ConfigError(path: r.path + ".off_at", message: "expected a 24-hour time like \"23:00\"") }
+            t.offAtMinutes = minutes
+        }
+        t.heatBelowF = try r.double("heat_below_f") ?? t.heatBelowF
+        t.heatToF = try r.double("heat_to_f") ?? t.heatToF
+        t.outdoorBelowF = try r.double("outdoor_below_f") ?? t.outdoorBelowF
+        guard t.heatToF > t.heatBelowF else { throw ConfigError(path: r.path + ".heat_to_f", message: "must be above heat_below_f (\(Int(t.heatBelowF)))") }
+        guard (40...85).contains(t.heatBelowF), (40...85).contains(t.heatToF) else { throw ConfigError(path: r.path, message: "heat_below_f and heat_to_f must be between 40 and 85 °F") }
+        return t
     }
 
     static func parseClock(_ s: String) -> Int? {

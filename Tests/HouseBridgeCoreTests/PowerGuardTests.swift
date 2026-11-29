@@ -90,3 +90,14 @@ final class PowerGuardTests: XCTestCase {
         XCTAssertThrowsError(try ConfigLoader.parse(base.replacingOccurrences(of: "settle_seconds: 12", with: "settle: 12")))   // typo
     }
 }
+
+final class HueNamesTests: XCTestCase {
+    func testIdsBecomeNames() {
+        let names = ["5d874749-ccad-41b2-89a7-66706fa32994": "Hue outdoor wall 1"]
+        XCTAssertEqual(HueClient.readable(path: "/resource/light/5d874749-ccad-41b2-89a7-66706fa32994", names: names), "light ‘Hue outdoor wall 1’")
+        XCTAssertEqual(HueClient.readable(path: "/resource/light/unknown", names: names), "/resource/light/unknown")
+        XCTAssertEqual(HueClient.readable("device (light) 5d874749-ccad-41b2-89a7-66706fa32994 has communication issues", names: names),
+                       "device (light) ‘Hue outdoor wall 1’ has communication issues")
+        XCTAssertEqual(HueClient.readable("nothing to replace", names: [:]), "nothing to replace")
+    }
+}

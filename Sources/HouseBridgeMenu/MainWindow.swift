@@ -97,6 +97,7 @@ struct MainWindowView: View {
         HStack(spacing: 10) {
             sidebarButton("Edit Config") { NSWorkspace.shared.open(model.configPath) }
             sidebarButton("Reload") { model.reload() }
+            if model.sensorHelperNeeded { sidebarButton("Restart Helper") { model.restartHelper() } }
             sidebarButton("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.configPath]) }
             sidebarButton(model.diagnosticsBusy ? "Testing…" : "Copy Diagnostics") { model.copyDiagnostics() }
                 .disabled(model.diagnosticsBusy)
