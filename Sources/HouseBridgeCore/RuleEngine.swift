@@ -526,7 +526,7 @@ public actor RuleEngine {
                     try await RuleEngine.run(action, executor: executor, log: log)
                     if isScheduled, !manual { await self?.markApplied(action.targets.keys) }
                 } catch {
-                    log(LogEntry(level: .error, category: "rules", message: "‘\(name)’ action failed: \(error)"))
+                    log(LogEntry(level: .forFailure(error), category: "rules", message: "‘\(name)’ action failed: \(error)"))
                     // A scheduled change that did not happen is tried again, not forgotten until the next occurrence.
                     // A manual run is not retried (the person is watching); its override is withdrawn so the schedule still applies.
                     if manual { await self?.withdrawOverride(action.targets.keys) }
@@ -668,7 +668,7 @@ public actor RuleEngine {
             log(LogEntry(category: "rules", message: "catch-up (\(reason)): ‘\(item.rule)’ was last due \(RuleEngine.format(item.at))"))
             do { try await RuleEngine.run(item.action, executor: executor, log: log); markApplied(item.keys) }
             catch {
-                log(LogEntry(level: .error, category: "rules", message: "catch-up ‘\(item.rule)’ failed: \(error)"))
+                log(LogEntry(level: .forFailure(error), category: "rules", message: "catch-up ‘\(item.rule)’ failed: \(error)"))
                 failed.formUnion(item.keys)
             }
         }
@@ -678,7 +678,7 @@ public actor RuleEngine {
     private func scheduleRetry(_ keys: Set<String>, attempt: Int) {
         guard !keys.isEmpty, runner != nil else { return }   // not after stop()
         guard attempt < retryDelays.count else {
-            log(LogEntry(level: .error, category: "rules", message: "giving up on \(keys.sorted().joined(separator: ", ")); the next schedule time or restart will try again"))
+            log(LogEntry(level: .warning, category: "rules", message: "giving up on \(keys.sorted().joined(separator: ", ")); the next schedule time or restart will try again"))
             return
         }
         retryKeys.formUnion(keys)
@@ -855,7 +855,7 @@ public actor RuleEngine {
             guard !Task.isCancelled else { return }
             await self?.lightTimerFired(key)
             do { try await executor.execute(off) }
-            catch { log(LogEntry(level: .error, category: "rules", message: "‘\(name)’ auto-off failed: \(error)")) }
+            catch { log(LogEntry(level: .forFailure(error), category: "rules", message: "‘\(name)’ auto-off failed: \(error)")) }
         }
         lightOffTimers[key] = (PauseTargets(lights: target.lights, rooms: target.rooms, zones: target.zones), task, switchName, off)
         if let switchName { onSwitch(switchName, true) }
@@ -871,7 +871,7 @@ public actor RuleEngine {
         repeaters[key] = Task {
             while !Task.isCancelled {
                 do { try await executor.execute(action) }
-                catch { log(LogEntry(level: .error, category: "rules", message: "‘\(rule)’ dim failed: \(error)")); return }
+                catch { log(LogEntry(level: .forFailure(error), category: "rules", message: "‘\(rule)’ dim failed: \(error)")); return }
                 try? await Task.sleep(for: .milliseconds(intervalMs))
             }
         }

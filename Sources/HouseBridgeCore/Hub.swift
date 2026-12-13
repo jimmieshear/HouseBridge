@@ -126,6 +126,11 @@ public final class Hub: @unchecked Sendable {
     private var engine: RuleEngine?
     private var homekit: HomeKitBridge?
     private var kasaBridge: KasaBridge?
+    private var hueClient: HueClient?
+    private var lutronBridge: LutronBridge?
+    /// False for a hub that replaces a running one (config reload): the old hub's state is put back instead, and the
+    /// startup catch-up of overnight `at:` rules (which would switch off lights someone turned on since) is skipped.
+    private let catchUpAtStart: Bool
     private var tasks: [Task<Void, Never>] = []
     private let active = ActiveFlag()
 
@@ -133,8 +138,10 @@ public final class Hub: @unchecked Sendable {
                 log: @escaping @Sendable (LogEntry) -> Void,
                 status: @escaping @Sendable (Subsystem, ConnectionStatus) -> Void,
                 onEvent: @escaping @Sendable (TriggerEvent) -> Void = { _ in },
-                onSensors: @escaping @Sendable ([SensorReading], Bool) -> Void = { _, _ in }) {
+                onSensors: @escaping @Sendable ([SensorReading], Bool) -> Void = { _, _ in },
+                catchUpAtStart: Bool = true) {
         self.config = config
+        self.catchUpAtStart = catchUpAtStart
         self.paths = paths
         self.dryRun = dryRun
         self.hosts = KnownHosts(url: paths.knownHostsFile)
@@ -173,6 +180,7 @@ public final class Hub: @unchecked Sendable {
         } else if let hue = config.hue {
             if let creds = HueClient.load(from: paths.hueFile), creds.host == hue.host {
                 let client = HueClient(credentials: creds, hosts: hosts)
+                hueClient = client
                 executor = HueActions(client: client)
                 lightsConnected = { names in (try? await client.lightsConnected(names)) ?? false }
                 lightsOn = { names in (try? await client.lightsOn(names)) ?? false }
@@ -237,6 +245,7 @@ public final class Hub: @unchecked Sendable {
         }
         // Dry runs must not touch the real hold state.
         let relay = SwitchRelay()
+        let lutronOutlets = config.lutron?.homekit ?? []
         let snapshotRelay = SnapshotRelay()
         let engine = RuleEngine(config: config, executor: router, onEvent: eventSink,
                                 holdStore: dryRun ? nil : HoldStore(url: paths.holdsFile),
@@ -245,7 +254,7 @@ public final class Hub: @unchecked Sendable {
                                 onSwitch: { relay.set($0, $1) },
                                 cancelLutronTimers: { [weak router] in router?.lutron?.cancelOffTimers(for: $0) },
                                 cancelPlugTimers: { [weak router] in router?.kasa?.cancelOffTimers(for: $0) },
-                                catchUpOnStart: dryRun ? nil : 5, groupMembers: groupMembers, log: log)
+                                catchUpOnStart: dryRun || !catchUpAtStart ? nil : 5, groupMembers: groupMembers, log: log)
         self.engine = engine
         Task { await engine.start() }
 
@@ -263,7 +272,15 @@ public final class Hub: @unchecked Sendable {
             let bridge = LutronBridge(config: lutron, emit: { engine.submit($0) },
                                       status: { status(.lutron, $0) }, log: log)
             lutronBridge = dryRun ? nil : bridge
+            self.lutronBridge = lutronBridge
             router.lutron = lutronBridge
+            if !lutronOutlets.isEmpty {
+                // Home.app outlets follow the real switch, whoever changed it (wall, app, rule).
+                bridge.onSwitchState = { names, on in
+                    let have = Set(names.map { $0.lowercased() })
+                    for outlet in lutronOutlets where have.contains(outlet.lowercased()) { relay.setOutlet(outlet, on) }
+                }
+            }
             tasks.append(Task { await bridge.run() })
         } else {
             status(.lutron, .notConfigured)
@@ -303,6 +320,17 @@ public final class Hub: @unchecked Sendable {
                                            },
                                            outlets: config.homekitOutlets,
                                            onOutletWrite: { [weak router] name, on in
+                                               if lutronOutlets.contains(where: { $0.lowercased() == name.lowercased() }) {
+                                                   Task {
+                                                       guard let lutron = router?.lutron else { return }
+                                                       do { try await lutron.setSwitch(name, on: on) }
+                                                       catch {
+                                                           log(LogEntry(level: .error, category: "homekit", message: "switching ‘\(name)’ from Home.app failed: \(describeError(error))"))
+                                                           if let real = try? await lutron.isOn(name) { relay.setOutlet(name, real) }   // put Home.app back
+                                                       }
+                                                   }
+                                                   return
+                                               }
                                                Task {
                                                    guard let kasa = router?.kasa else { return }
                                                    do { try await kasa.setPlug(name, on: on) }
@@ -414,6 +442,59 @@ public final class Hub: @unchecked Sendable {
         } else {
             status(.unifi, .notConfigured)
         }
+    }
+
+    // MARK: Keeping the lights through a config reload
+
+    /// What every connected Hue light and Lutron switch is doing right now. Gives up after `timeout` seconds (a bridge
+    /// that does not answer must not hold up a reload); nil then, or when there is nothing to read.
+    public func captureState(timeout: TimeInterval = 6) async -> HouseState? {
+        let hue = hueClient, lutron = lutronBridge
+        guard hue != nil || lutron != nil else { return nil }
+        return await withTaskGroup(of: HouseState?.self) { group in
+            group.addTask {
+                var state = HouseState()
+                if let hue { state.lights = (try? await hue.lightSnapshots()) ?? [] }
+                if let lutron, lutron.isConnected { state.switches = await lutron.switchStates() }
+                return state.isEmpty ? nil : state
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(timeout)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// Once this hub's bridges are connected, puts back whatever differs from `state` (taken from the hub it replaced):
+    /// switches first (the bulbs behind them need power), then the Hue lights. Logs what it changed.
+    public func restoreAfterStart(_ state: HouseState) {
+        let hue = hueClient, lutron = lutronBridge, log = logSink
+        tasks.append(Task {
+            // Wait (up to 30 s) for Lutron to connect.
+            if lutron != nil { for _ in 0..<30 where !(lutron?.isConnected ?? true) { try? await Task.sleep(for: .seconds(1)) } }
+            try? await Task.sleep(for: .seconds(2))
+            if Task.isCancelled { return }
+            var changed: [String] = []
+            if let lutron, lutron.isConnected, !state.switches.isEmpty {
+                let current = await lutron.switchStates()
+                for (name, on) in HouseState.switchPlan(saved: state.switches, current: current) {
+                    do { try await lutron.setSwitch(name, on: on); changed.append("switch ‘\(name)’ \(on ? "on" : "off")") }
+                    catch { log(LogEntry(level: .warning, category: "reload", message: "could not put switch ‘\(name)’ back \(on ? "on" : "off"): \(describeError(error))")) }
+                }
+                if !changed.isEmpty { try? await Task.sleep(for: .seconds(4)) }   // bulbs behind a switch need a moment to rejoin
+            }
+            if let hue, !state.lights.isEmpty, !Task.isCancelled {
+                if let current = try? await hue.lightSnapshots() {
+                    let plan = HouseState.plan(saved: state.lights, current: current)
+                    let result = await hue.apply(plan)
+                    changed += result.done.map { "light ‘\($0)’" }
+                    for f in result.failed {
+                        log(LogEntry(level: .warning, category: "reload", message: "could not put ‘\(f.name)’ back: \(describeError(f.error))"))
+                    }
+                }
+            }
+            log(LogEntry(category: "reload", message: changed.isEmpty ? "state after reload matches what it was before" : "put back after reload: " + changed.joined(separator: ", ")))
+        })
     }
 
     /// Quits and restarts the HomeKit helper (the window's "Restart Helper" button). Does nothing in a dry run or when

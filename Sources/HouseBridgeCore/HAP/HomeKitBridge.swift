@@ -391,8 +391,8 @@ public final class HomeKitBridge: @unchecked Sendable {
     /// Reflects a Kasa plug's real state in Home.app (after a write, a rule, or a poll).
     public func setOutlet(_ name: String, on: Bool) {
         queue.async {
+            self.outletState[name.lowercased()] = on   // kept even before start: Lutron reports its state as soon as it connects
             guard self.running else { return }
-            self.outletState[name.lowercased()] = on
             if let key = self.outletKeys[name.lowercased()] { self.server?.setValue(key, .bool(on)) }
         }
     }

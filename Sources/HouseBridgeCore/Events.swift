@@ -60,6 +60,14 @@ public struct TriggerEvent: Sendable {
 
 public enum LogLevel: String, Sendable { case info, warning, error }
 
+extension LogLevel {
+    /// A failure caused by a Hue bulb with no power (its wall switch is off, so Hue says "has communication issues") is
+    /// expected, not a fault: it reads as a warning. Anything else stays an error.
+    public static func forFailure(_ error: Error) -> LogLevel {
+        "\(error)".contains("has communication issues") ? .warning : .error
+    }
+}
+
 public struct LogEntry: Sendable, Identifiable {
     public let id = UUID()
     public let date: Date

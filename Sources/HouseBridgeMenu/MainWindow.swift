@@ -3,7 +3,7 @@ import AppKit
 import HouseBridgeCore
 import CoreImage.CIFilterBuiltins
 
-/// The main window: icon, connection status and actions on top, what is coming up in the middle, the activity log below.
+/// The main window: icon, connection status and actions on top, what is coming up in the middle, recent automation events below.
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -330,12 +330,12 @@ struct MainWindowView: View {
 
     private var log: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recent activity").font(.headline)
+            Text("Recent Events").font(.headline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    if model.activity.isEmpty { Text("Nothing yet").foregroundStyle(.secondary) }
+                    if model.activity.isEmpty { Text("No automation has run yet").foregroundStyle(.secondary) }
                     ForEach(model.activity) { entry in
-                        Text("\(Self.logTime.string(from: entry.date))  \(entry.category): \(entry.message)")
+                        Text("\(Self.logTime.string(from: entry.date))  \(entry.message)")
                             .foregroundStyle(entry.level == .error ? .red : entry.level == .warning ? .orange : .primary)
                             .textSelection(.enabled)
                     }

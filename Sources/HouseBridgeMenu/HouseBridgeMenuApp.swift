@@ -4,10 +4,11 @@ import HouseBridgeCore
 import CoreImage.CIFilterBuiltins
 
 /// Menu bar front end. All behaviour comes from ~/.config/housebridge/config.yaml; this just shows status
-/// and recent activity, and reloads the file whenever it changes.
+/// and recent automation events, and reloads the file whenever it changes.
 @MainActor
 final class AppModel: ObservableObject {
     @Published var statuses: [Subsystem: ConnectionStatus] = [:]
+    /// Automation that ran or was decided recently (rules, presence, alarms, thermostats, reloads); not every device event.
     @Published var activity: [LogEntry] = []
     @Published var configError: String?
     @Published var ruleCount = 0
@@ -81,41 +82,60 @@ final class AppModel: ObservableObject {
         return "house"   // starting up, or something is disconnected
     }
 
+    /// Reloads that arrive while one is still capturing the old state wait for it, then run once more.
+    private var reloading = false
+    private var reloadAgain = false
+
     func reload() {
-        do {
-            let config = try ConfigLoader.load(from: paths.configFile)
-            hub?.stop()
-            statuses = [:]
-            sensors = []
-            sensorHelperConnected = false
-            sensorsConfigured = config.homeSensors != nil
-            sensorHelperNeeded = config.homeSensors?.needsHelper ?? false
-            ruleCount = config.rules.count
-            currentConfig = config
-            configError = nil
-            let hub = Hub(config: config, paths: paths,
-                          log: { [weak self] e in Task { @MainActor in self?.append(e) } },
-                          status: { [weak self] s, st in
-                              Task { @MainActor in
-                                  self?.statuses[s] = st
-                                  if s == .homekit { self?.refreshHomeKit() }
-                              }
-                          },
-                          onEvent: { [weak self] e in
-                              Task { @MainActor in self?.append(LogEntry(category: "event", message: e.summary)) }
-                          },
-                          onSensors: { [weak self] readings, connected in
-                              Task { @MainActor in self?.sensors = readings; self?.sensorHelperConnected = connected }
-                          })
-            self.hub = hub
-            skippedKeys = Set(HoldStore(url: paths.skipsFile).load().keys)
-            hub.start()
-            append(LogEntry(category: "config", message: "loaded \(config.rules.count) rule(s)"))
-        } catch {
+        let config: Config
+        do { config = try ConfigLoader.load(from: paths.configFile) }
+        catch {
             // Keep whatever was running; surface the problem.
             configError = "\(error)"
             append(LogEntry(level: .error, category: "config", message: "\(error)"))
+            return
         }
+        guard let old = hub else { apply(config, keeping: nil); return }
+        if reloading { reloadAgain = true; return }
+        reloading = true
+        // Before the old hub goes away, note what every light and switch is doing; the new hub puts back anything that
+        // differs, so a reload does not turn off lights that were on.
+        Task {
+            let state = await old.captureState()
+            apply(config, keeping: state)
+            reloading = false
+            if reloadAgain { reloadAgain = false; reload() }
+        }
+    }
+
+    private func apply(_ config: Config, keeping state: HouseState?) {
+        hub?.stop()
+        statuses = [:]
+        sensors = []
+        sensorHelperConnected = false
+        sensorsConfigured = config.homeSensors != nil
+        sensorHelperNeeded = config.homeSensors?.needsHelper ?? false
+        ruleCount = config.rules.count
+        currentConfig = config
+        configError = nil
+        let hub = Hub(config: config, paths: paths,
+                      log: { [weak self] e in Task { @MainActor in self?.append(e) } },
+                      status: { [weak self] s, st in
+                          Task { @MainActor in
+                              self?.statuses[s] = st
+                              if s == .homekit { self?.refreshHomeKit() }
+                          }
+                      },
+                      onEvent: { _ in },   // device events go to the log file, not the window
+                      onSensors: { [weak self] readings, connected in
+                          Task { @MainActor in self?.sensors = readings; self?.sensorHelperConnected = connected }
+                      },
+                      catchUpAtStart: state == nil)   // a reload keeps the running state instead of replaying overnight rules
+        self.hub = hub
+        skippedKeys = Set(HoldStore(url: paths.skipsFile).load().keys)
+        hub.start()
+        if let state { hub.restoreAfterStart(state) }
+        append(LogEntry(category: "config", message: "loaded \(config.rules.count) rule(s)"))
     }
 
     /// A sensor's reading is old: its source is disconnected (the HomeKit helper, or the UniFi console), it is unreachable,
@@ -134,9 +154,15 @@ final class AppModel: ObservableObject {
         homeKit = currentConfig?.homekit == nil ? nil : HomeKitBridge.pairingInfo(paths: paths)
     }
 
+    /// Categories that describe automation (what ran, what was skipped or failed), as opposed to device traffic.
+    private static let automationCategories: Set<String> = [
+        "rules", "presence", "alarm", "holiday", "simulate", "thermostat", "reload", "config", "music", "shortcuts", "diagnostics",
+    ]
+
     private func append(_ entry: LogEntry) {
+        guard Self.automationCategories.contains(entry.category) else { return }
         activity.insert(entry, at: 0)
-        if activity.count > 60 { activity.removeLast(activity.count - 60) }
+        if activity.count > 100 { activity.removeLast(activity.count - 100) }
     }
 
     /// Everything automatic that is coming up (see `Upcoming`).

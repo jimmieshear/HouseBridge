@@ -24,8 +24,8 @@ public struct Config: Sendable {
     public var rules: [Rule] = []
     public init() {}
 
-    /// Kasa plugs published to Home.app as outlets, in config order.
-    public var homekitOutlets: [String] { kasa?.plugs.filter(\.homekit).map(\.name) ?? [] }
+    /// Kasa plugs, then Lutron switches (`lutron: homekit:`), published to Home.app as outlets, in config order.
+    public var homekitOutlets: [String] { (kasa?.plugs.filter(\.homekit).map(\.name) ?? []) + (lutron?.homekit ?? []) }
 
     /// Distinct `homekit_switch` names of the enabled rules, then the `buttons:`, in config order. Both are published
     /// to Home.app as switches; a button resets itself a second after it is pressed.
@@ -57,6 +57,8 @@ public struct LutronPower: Sendable, Equatable {
 
 public struct LutronConfig: Sendable {
     public var powers: [LutronPower] = []
+    /// Switches (full name or name, as in rules) published to Home.app as Outlets, with their real on/off state.
+    public var homekit: [String] = []
     public var host: String
     public var port: Int = 8081
     public var caPath: String
@@ -299,7 +301,7 @@ public enum ConfigLoader {
 
         var config = Config()
         if let l = try r.reader("lutron") {
-            try l.rejectUnknown(["host", "port", "certs_dir", "ca", "cert", "key", "powers"])
+            try l.rejectUnknown(["host", "port", "certs_dir", "ca", "cert", "key", "powers", "homekit"])
             let found = try l.string("certs_dir").map { try discoverPEMs(in: resolve($0, base: baseDirectory), path: l.path + ".certs_dir") }
             func file(_ key: String, _ discovered: String?) throws -> String {
                 if let explicit = try l.string(key) { return resolve(explicit, base: baseDirectory) }
@@ -312,6 +314,7 @@ public enum ConfigLoader {
                                          caPath: try file("ca", found?.ca),
                                          certPath: try file("cert", found?.cert),
                                          keyPath: try file("key", found?.key))
+            config.lutron?.homekit = try l.stringList("homekit")
             if let value = l.map["powers"], case .array(let items) = value {
                 for (i, item) in items.enumerated() {
                     guard case .map(let m) = item else { throw ConfigError(path: "\(l.path).powers[\(i)]", message: "must be a map") }
@@ -513,6 +516,15 @@ public enum ConfigLoader {
         }
         if let kasa = config.kasa, config.homekit == nil, let plug = kasa.plugs.first(where: \.homekit) {
             throw ConfigError(path: "kasa.plugs", message: "plug '\(plug.name)' has 'homekit: true', which needs a 'homekit:' section")
+        }
+        if let lutron = config.lutron, config.homekit == nil, let name = lutron.homekit.first {
+            throw ConfigError(path: "lutron.homekit", message: "switch '\(name)' is published to Home.app, so it needs a 'homekit:' section")
+        }
+        do {
+            var seen = Set<String>()
+            for name in config.homekitOutlets where !seen.insert(name.lowercased()).inserted {
+                throw ConfigError(path: "lutron.homekit", message: "two Home.app outlets are named '\(name)' (Kasa plugs and Lutron switches share names)")
+            }
         }
         if config.lightDefaults != nil && config.hue == nil {
             throw ConfigError(path: "light_defaults", message: "sets the color temperature of Hue lights, so it needs a 'hue:' section")

@@ -70,6 +70,18 @@ final class KasaTests: XCTestCase {
         XCTAssertThrowsError(try ConfigLoader.parse(noKasa))
     }
 
+    func testLutronSwitchAsHomeKitOutlet() throws {
+        let base = """
+        lutron: { host: 1.1.1.1, ca: /a, cert: /b, key: /c, homekit: [Exterior String Lights] }
+        unifi: { host: 3.3.3.3, username: u, password: p }
+        """
+        let c = try ConfigLoader.parse(base + "\nhomekit: { name: HB }\n")
+        XCTAssertEqual(c.homekitOutlets, ["Exterior String Lights"])
+        XCTAssertThrowsError(try ConfigLoader.parse(base + "\n"))   // needs a homekit: section
+        let clash = base + "\nhomekit: { name: HB }\nkasa:\n  plugs:\n    - { name: exterior string lights, host: 10.0.0.5, homekit: true }\n"
+        XCTAssertThrowsError(try ConfigLoader.parse(clash))
+    }
+
     func testPlugAsHomeKitOutlet() throws {
         let yaml = """
         unifi: { host: 3.3.3.3, username: u, password: p }

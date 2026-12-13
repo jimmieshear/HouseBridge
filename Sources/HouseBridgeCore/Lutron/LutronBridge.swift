@@ -59,6 +59,9 @@ public final class LutronBridge: @unchecked Sendable {
     private var devicesByZone: [String: LutronDevice] = [:]
     private var zoneState: [String: Bool] = [:]
     private var unhandledLogged = 0
+    /// Called with a switch's names (full name first) and its real state: for every switch when the connection comes up
+    /// and on every change, so Home.app outlets follow wall-switch presses and rules alike. Set before `run()`.
+    public var onSwitchState: (@Sendable ([String], Bool) -> Void)?
 
     // Output side: written by the session, read by rule actions from any thread.
     private let outLock = NSLock()
@@ -249,6 +252,8 @@ public final class LutronBridge: @unchecked Sendable {
             throw LutronError.unknownSwitch(device, available: candidates.map(\.fullName).sorted())
         }
         outLock.withLock { offTimers.removeValue(forKey: zone)?.cancel() }
+        // Every command HouseBridge sends to Lutron is logged, so an unexplained switch event can be told apart from ours.
+        log(LogEntry(category: "lutron", message: "sending ‘\(target.fullName)’ \(on ? "on" : "off")" + (on ? (offAfter.map { ", off again after \(Int($0)) s" } ?? "") : "")))
         try await LutronBridge.goToLevel(conn, zone: zone, level: on ? 100 : 0)
         guard on, let offAfter else { return }
         let timer = Task { [weak self] in
@@ -273,6 +278,17 @@ public final class LutronBridge: @unchecked Sendable {
         let response = try await conn.request("ReadRequest", "\(zone)/status")
         guard let status = (response["Body"] as? JSON)?["ZoneStatus"] as? JSON else { return nil }
         return zoneIsOn(status)
+    }
+
+    /// True once the session is up and commands can be sent.
+    public var isConnected: Bool { outLock.withLock { liveConnection != nil } }
+
+    /// Every switch/dimmer's real state (asked of the bridge): full name → on. Switches that do not answer are left out.
+    public func switchStates() async -> [String: Bool] {
+        let names = outLock.withLock { switchDevices.filter { $0.zoneHref != nil }.map(\.fullName) }
+        var out: [String: Bool] = [:]
+        for name in names { if let on = try? await isOn(name) { out[name] = on } }
+        return out
     }
 
     /// Cancels pending `off_after_seconds` timers for these switches (names as in rules), leaving their state as is.
@@ -343,6 +359,7 @@ public final class LutronBridge: @unchecked Sendable {
     private func prime(_ zone: JSON) {
         guard let href = (zone["Zone"] as? JSON)?["href"] as? String, let on = zoneIsOn(zone) else { return }
         zoneState[href] = on
+        if let d = devicesByZone[href] { onSwitchState?([d.fullName, d.name], on) }
     }
 
     private func handleZone(_ zone: JSON) {
@@ -350,6 +367,7 @@ public final class LutronBridge: @unchecked Sendable {
               let device = devicesByZone[href] else { return }
         defer { zoneState[href] = on }
         guard zoneState[href] != on else { return } // level-only changes on a dimmer
+        onSwitchState?([device.fullName, device.name], on)
         let level = zone["Level"] as? Int
         emit(TriggerEvent(source: .lutronSwitch, device: device.fullName,
                           deviceAliases: [device.name, device.href, device.model],
