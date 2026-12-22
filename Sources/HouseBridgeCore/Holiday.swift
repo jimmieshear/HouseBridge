@@ -12,7 +12,18 @@ public enum HolidayStep: Sendable {
     /// Scene theme: recall a Hue scene (e.g. an animated "Jolly") in a zone.
     case scene(name: String, zone: String)
     /// End of a scene theme: the zone goes off.
-    case sceneEnd(zone: String)
+    /// With `kelvin`, the zone is then reset to that white (a light left in a scene's colors would otherwise come back colored).
+    case sceneEnd(zone: String, kelvin: Int? = nil)
+}
+
+/// A yearly range of calendar days, inclusive; one such as Dec 10 – Jan 1 wraps the year.
+public struct MonthDayRange: Sendable {
+    public var from: Holiday.MonthDay, to: Holiday.MonthDay
+    public func contains(_ day: Date, calendar: Calendar) -> Bool {
+        let c = calendar.dateComponents([.month, .day], from: day)
+        let md = (c.month ?? 0) * 100 + (c.day ?? 0)
+        return from.ordinal <= to.ordinal ? (from.ordinal...to.ordinal).contains(md) : (md >= from.ordinal || md <= to.ordinal)
+    }
 }
 
 /// A holiday theme: on the days from `from` to `to`, during `between`, color-capable lights wear the holiday colors.
@@ -31,15 +42,15 @@ public struct Holiday: Sendable {
     /// and, like the evening-light rules, ignores presence holds.
     public var scene: String?
     public var zone: String?
+    /// Scene themes only, set by an explicit `normal_color_temp_kelvin`: the zone is reset to this white after switching off.
+    public var sceneResetKelvin: Int?
     public var brightness: Double?
     public var between: TimeWindow
     public var normalKelvin: Int
 
     /// Windows run on whole calendar days; a range such as Dec 28 – Jan 2 wraps the year.
     func covers(_ day: Date, calendar: Calendar) -> Bool {
-        let c = calendar.dateComponents([.month, .day], from: day)
-        let md = (c.month ?? 0) * 100 + (c.day ?? 0)
-        return from.ordinal <= to.ordinal ? (from.ordinal...to.ordinal).contains(md) : (md >= from.ordinal || md <= to.ordinal)
+        MonthDayRange(from: from, to: to).contains(day, calendar: calendar)
     }
 
     /// The evening window that starts on `day`, if that day is part of the holiday.
@@ -74,6 +85,16 @@ extension ConfigLoader {
         return (1...days[m - 1]).contains(d) ? .init(month: m, day: d) : nil
     }
 
+    /// `[“12-10”, “01-01”]` as a yearly day range.
+    static func parseMonthDayRange(_ r: Reader, _ key: String) throws -> MonthDayRange? {
+        guard let raw = r.map[key] else { return nil }
+        guard case .array(let parts) = raw, parts.count == 2,
+              let a = parseMonthDay(parts[0].stringValue), let b = parseMonthDay(parts[1].stringValue) else {
+            throw ConfigError(path: r.path + "." + key, message: "expected two days such as [\"12-10\", \"01-01\"]")
+        }
+        return MonthDayRange(from: a, to: b)
+    }
+
     static func parseHoliday(_ r: Reader) throws -> Holiday {
         try r.rejectUnknown(["name", "enabled", "from", "to", "colors", "scene", "zone", "brightness", "between", "normal_color_temp_kelvin"])
         let name = try r.requireString("name")
@@ -103,6 +124,7 @@ extension ConfigLoader {
             window = TimeWindow(start: s, end: e)
         }
         return Holiday(name: name, enabled: try r.bool("enabled") ?? true, from: from, to: to, colors: colors, scene: scene, zone: zone,
+                       sceneResetKelvin: scene != nil && r.map["normal_color_temp_kelvin"] != nil ? kelvin : nil,
                        brightness: brightness, between: window, normalKelvin: kelvin)
     }
 }

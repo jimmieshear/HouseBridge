@@ -179,7 +179,14 @@ public struct Rule: Sendable {
     /// `skip_next:` on a button: scheduled rules whose next occurrence (if within `RuleEngine.skipNextHorizon`) is skipped
     /// when the button is pressed, e.g. a night light that must outlast the "off at 23:05" rule.
     public var skipNext: [String] = []
+    /// `except_dates: ["12-10", "01-01"]`: the rule does nothing on these days of the year (wraps the year), e.g. a
+    /// light that a holiday scene theme drives instead.
+    public var exceptDates: MonthDayRange?
     public var actions: [Action]
+
+    func isSuppressed(on date: Date, calendar: Calendar = .current) -> Bool {
+        exceptDates?.contains(date, calendar: calendar) ?? false
+    }
 }
 
 public struct TriggerSpec: Sendable {
@@ -755,7 +762,7 @@ public enum ConfigLoader {
     }
 
     private static func parseRule(_ r: Reader) throws -> Rule {
-        try r.rejectUnknown(["name", "enabled", "when", "between", "cooldown_seconds", "on_resume", "ignore_presence", "homekit_switch", "then"])
+        try r.rejectUnknown(["name", "enabled", "when", "between", "cooldown_seconds", "on_resume", "ignore_presence", "homekit_switch", "except_dates", "then"])
         guard let w = try r.reader("when") else { throw ConfigError(path: r.path, message: "missing 'when'") }
 
         let trigger = try parseTrigger(w)
@@ -783,7 +790,8 @@ public enum ConfigLoader {
                         cooldownSeconds: try r.double("cooldown_seconds") ?? 0,
                         onResume: try r.bool("on_resume") ?? false,
                         ignorePresence: try r.bool("ignore_presence") ?? false,
-                        homekitSwitch: try r.string("homekit_switch"), actions: actions)
+                        homekitSwitch: try r.string("homekit_switch"),
+                        exceptDates: try parseMonthDayRange(r, "except_dates"), actions: actions)
         if rule.trigger.source == .pico, rule.actions.contains(where: {
             if case .dim(_, _, true, _) = $0 { return true } else { return false }
         }), !["hold", "press"].contains(rule.trigger.kind) {

@@ -400,6 +400,7 @@ public actor RuleEngine {
         for rule in config.rules where rule.enabled {
             guard let schedule = rule.trigger.schedule,
                   let at = schedule.previous(onOrBefore: current, location: config.location),
+                  !rule.isSuppressed(on: at),
                   rule.between?.contains(at, location: config.location) ?? true else { continue }
             for action in rule.actions {
                 for key in action.targets.keys where held.contains(key) {
@@ -487,6 +488,10 @@ public actor RuleEngine {
         }
         if let (hold, until) = activeHold(pausing: rule) {
             log(LogEntry(category: "rules", message: "‘\(rule.name)’ skipped: paused by ‘\(hold.name)’ until \(RuleEngine.format(until))"))
+            return
+        }
+        if rule.isSuppressed(on: Date()) {
+            log(LogEntry(category: "rules", message: "‘\(rule.name)’ skipped: not on these dates"))
             return
         }
         if let window = rule.between, !window.contains(Date(), location: config.location) {
@@ -638,6 +643,7 @@ public actor RuleEngine {
         for rule in config.rules where rule.enabled {
             guard let schedule = rule.trigger.schedule,
                   let at = schedule.previous(onOrBefore: current, location: config.location),
+                  !rule.isSuppressed(on: at),
                   rule.between?.contains(at, location: config.location) ?? true,
                   activeHold(pausing: rule) == nil else { continue }
             for action in rule.actions {
@@ -720,7 +726,7 @@ public actor RuleEngine {
                 }
                 if end <= date, date < end.addingTimeInterval(RuleEngine.holidayEndGrace), !done.contains("\(h.name)|\(stamp)|end") {
                     // With someone home the lights may be in use: only the color is reset.
-                    out.append(("\(h.name)|\(stamp)|end", h, h.scene != nil ? .sceneEnd(zone: h.zone!)
+                    out.append(("\(h.name)|\(stamp)|end", h, h.scene != nil ? .sceneEnd(zone: h.zone!, kelvin: h.sceneResetKelvin)
                         : .end(kelvin: h.normalKelvin, turnOff: !anyHoldActive, except: sceneZones)))
                 }
             }
@@ -753,7 +759,7 @@ public actor RuleEngine {
                     continue
                 }
                 done.insert(key)
-                log(LogEntry(category: "holiday", message: "‘\(holiday.name)’: \({ switch step { case .start: return "lights on in holiday colors"; case .scene(let n, let z): return "scene ‘\(n)’ on in ‘\(z)’"; case .sceneEnd(let z): return "‘\(z)’ off"; case .end: return "back to normal" } }())"))
+                log(LogEntry(category: "holiday", message: "‘\(holiday.name)’: \({ switch step { case .start: return "lights on in holiday colors"; case .scene(let n, let z): return "scene ‘\(n)’ on in ‘\(z)’"; case .sceneEnd(let z, _): return "‘\(z)’ off"; case .end: return "back to normal" } }())"))
                 do { try await RuleEngine.run(.holiday(step), executor: executor, log: log) }
                 catch { log(LogEntry(level: .error, category: "holiday", message: "‘\(holiday.name)’ failed: \(error)")) }
             }

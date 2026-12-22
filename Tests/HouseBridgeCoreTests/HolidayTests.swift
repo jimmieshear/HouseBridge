@@ -115,6 +115,28 @@ final class HolidayTests: XCTestCase {
         let during = await engine.dueHolidaySteps(at: w.start.addingTimeInterval(60), done: [])
         guard case .scene("Jolly", "Home Outside lights") = during[0].step else { return XCTFail("\(during)") }
         let end = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(30), done: [])
-        guard case .sceneEnd("Home Outside lights") = end[0].step else { return XCTFail("\(end)") }
+        guard case .sceneEnd("Home Outside lights", nil) = end[0].step else { return XCTFail("\(end)") }
+    }
+
+    func testSceneResetAndRuleExceptDates() async throws {
+        let cfg = try ConfigLoader.parse(yaml + """
+
+          - { name: Porch, from: "12-10", to: "01-01", scene: Jolly, zone: Front door, normal_color_temp_kelvin: 3000 }
+        rules:
+          - name: Evening
+            except_dates: ["12-10", "01-01"]
+            when: { at: "22:30" }
+            then: [{ action: light, light: X, on: false }]
+        """)
+        XCTAssertEqual(cfg.holidays[2].sceneResetKelvin, 3000)
+        let r = cfg.rules[0]
+        for (m, d, off) in [(12, 9, false), (12, 10, true), (12, 31, true), (1, 1, true), (1, 2, false), (7, 1, false)] {
+            XCTAssertEqual(r.isSuppressed(on: date(m, d), calendar: cal), off, "\(m)-\(d)")
+        }
+        XCTAssertThrowsError(try ConfigLoader.parse("rules:\n  - { name: x, except_dates: [\"12-10\"], when: { at: \"22:30\" }, then: [{ action: log, message: hi }] }"))
+        let engine = RuleEngine(config: cfg, executor: RecordingExecutor(), now: { Date() }, log: { _ in })
+        let w = cfg.holidays[2].window(startingOn: date(12, 25), location: cfg.location, calendar: cal)!
+        let end = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(30), done: [])
+        guard case .sceneEnd("Front door", 3000)? = end.first(where: { $0.holiday.name == "Porch" })?.step else { return XCTFail("\(end)") }
     }
 }

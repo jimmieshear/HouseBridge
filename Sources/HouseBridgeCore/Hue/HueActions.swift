@@ -57,10 +57,21 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
         switch step {
         case .scene(let name, let zone):
             return try await execute(.scene(name: name, room: nil, zone: zone, brightness: nil))
-        case .sceneEnd(let zone):
+        case .sceneEnd(let zone, let kelvin):
             var target = HueTarget(); target.zones = [zone]
             var state = LightState(); state.on = false
-            return try await execute(.light(target, state))
+            try await execute(.light(target, state))
+            // Separate from switching off, and per light, so the lights stay off (as for the color themes).
+            if let kelvin {
+                let inv = try await client.inventory(refresh: true)
+                var firstError: Error?
+                for id in inv.zoneLightIds([zone]) {
+                    do { try await put("light", id, ["color_temperature": ["mirek": min(500, max(153, 1_000_000 / max(kelvin, 1)))]]) }
+                    catch { firstError = firstError ?? error }
+                }
+                if let firstError { throw firstError }
+            }
+            return
         default: break
         }
         let inv = try await client.inventory(refresh: true)
