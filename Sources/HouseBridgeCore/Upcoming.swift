@@ -31,9 +31,10 @@ public enum Upcoming {
             var after = now
             for _ in 0..<8 {   // a daily rule shows up once per day inside the window
                 guard let next = schedule.next(after: after, location: config.location, calendar: calendar), next <= rangeEnd else { break }
+                after = next
+                if rule.isSuppressed(on: next, calendar: calendar) { continue }
                 out.append(UpcomingEvent(date: next, title: rule.name, detail: schedule.summary, ruleName: rule.name,
                                          skipped: skips.contains(skipKey(rule.name, next))))
-                after = next
             }
         }
         for holiday in config.holidays where holiday.enabled {
