@@ -197,7 +197,7 @@ case "schedule":
     for h in config.holidays {
         let windows = h.upcoming(after: Date(), location: config.location, days: 400).prefix(2)
             .map { "\(f.string(from: $0.start))–\(tf.string(from: $0.end))" }
-        print("Holiday ‘\(h.name)’\(h.enabled ? "" : "  [disabled]"): \(h.colors.joined(separator: " ")) → next \(windows.first ?? "never")\(windows.count > 1 ? ", then \(windows[1])" : "")")
+        print("Holiday ‘\(h.name)’\(h.enabled ? "" : "  [disabled]"): \(h.scene.map { "scene ‘\($0)’ in zone ‘\(h.zone ?? "")’" } ?? h.colors.joined(separator: " ")) → next \(windows.first ?? "never")\(windows.count > 1 ? ", then \(windows[1])" : "")")
     }
     for sim in config.simulations {
         print("Simulated occupancy ‘\(sim.name)’\(sim.enabled ? "" : "  [disabled]"), next 7 days:")

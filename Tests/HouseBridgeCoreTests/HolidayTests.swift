@@ -74,11 +74,11 @@ final class HolidayTests: XCTestCase {
         XCTAssertTrue(before.isEmpty)
         let during = await engine.dueHolidaySteps(at: w.start.addingTimeInterval(60), done: [])
         XCTAssertEqual(during.count, 1)
-        if case .start(let colors, _) = during[0].step { XCTAssertEqual(colors.count, 3) } else { XCTFail() }
+        if case .start(let colors, _, _) = during[0].step { XCTAssertEqual(colors.count, 3) } else { XCTFail() }
         let again = await engine.dueHolidaySteps(at: w.start.addingTimeInterval(120), done: [during[0].key])
         XCTAssertTrue(again.isEmpty, "not repeated")
         let end = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(30), done: [during[0].key])
-        guard case .end(let kelvin, let off)? = end.first?.step else { return XCTFail("no end step") }
+        guard case .end(let kelvin, let off, _)? = end.first?.step else { return XCTFail("no end step") }
         XCTAssertEqual(kelvin, 2700); XCTAssertTrue(off)
         let late = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(2 * 3600), done: [])
         XCTAssertTrue(late.isEmpty, "too late to catch up")
@@ -92,8 +92,29 @@ final class HolidayTests: XCTestCase {
         await engine.start()
         await engine.handle(TriggerEvent(source: .unifi, device: "Door", input: "motion", kind: "start"))
         let end = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(30), done: [])
-        guard case .end(_, let off)? = end.first?.step else { return XCTFail("no end step") }
+        guard case .end(_, let off, _)? = end.first?.step else { return XCTFail("no end step") }
         XCTAssertFalse(off, "someone is home: only the color is reset")
         await engine.stop()
+    }
+
+    func testSceneThemeSkipsColorLightsInItsZoneAndIgnoresHolds() async throws {
+        let cfg = try ConfigLoader.parse(yaml + """
+
+          - name: Festavia
+            from: "12-10"
+            to: "01-01"
+            scene: Jolly
+            zone: Home Outside lights
+        """)
+        let scene = cfg.holidays[2]
+        XCTAssertEqual(scene.scene, "Jolly"); XCTAssertTrue(scene.covers(date(12, 25), calendar: cal))
+        XCTAssertTrue(scene.covers(date(1, 1), calendar: cal)); XCTAssertFalse(scene.covers(date(1, 2), calendar: cal))
+        XCTAssertThrowsError(try ConfigLoader.parse(yaml + "\n  - { name: x, from: \"12-10\", scene: Jolly }"))
+        let engine = RuleEngine(config: cfg, executor: RecordingExecutor(), now: { Date() }, log: { _ in })
+        let w = scene.window(startingOn: date(12, 25), location: cfg.location, calendar: cal)!
+        let during = await engine.dueHolidaySteps(at: w.start.addingTimeInterval(60), done: [])
+        guard case .scene("Jolly", "Home Outside lights") = during[0].step else { return XCTFail("\(during)") }
+        let end = await engine.dueHolidaySteps(at: w.end.addingTimeInterval(30), done: [])
+        guard case .sceneEnd("Home Outside lights") = end[0].step else { return XCTFail("\(end)") }
     }
 }

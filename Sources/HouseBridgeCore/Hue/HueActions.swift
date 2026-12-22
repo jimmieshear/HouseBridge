@@ -54,18 +54,32 @@ public final class HueActions: ActionExecutor, @unchecked Sendable {
     /// Applies a holiday step to every light that can show color (white-only lights are left alone).
     /// Every light is tried; the first failure is rethrown afterwards.
     private func holiday(_ step: HolidayStep) async throws {
-        let lights = try await client.inventory(refresh: true).lights.filter(\.supportsColor).sorted { $0.name < $1.name }
+        switch step {
+        case .scene(let name, let zone):
+            return try await execute(.scene(name: name, room: nil, zone: zone, brightness: nil))
+        case .sceneEnd(let zone):
+            var target = HueTarget(); target.zones = [zone]
+            var state = LightState(); state.on = false
+            return try await execute(.light(target, state))
+        default: break
+        }
+        let inv = try await client.inventory(refresh: true)
+        var skipped = Set<String>()
+        if case .start(_, _, let except) = step { skipped = Set(inv.zoneLightIds(except)) }
+        if case .end(_, _, let except) = step { skipped = Set(inv.zoneLightIds(except)) }
+        let lights = inv.lights.filter { $0.supportsColor && !skipped.contains($0.id) }.sorted { $0.name < $1.name }
         var firstError: Error?
         for (i, light) in lights.enumerated() {
             do {
                 switch step {
-                case .start(let colors, let brightness):
+                case .scene, .sceneEnd: break
+                case .start(let colors, let brightness, _):
                     var state = LightState()
                     state.on = true
                     state.brightness = brightness
                     state.colorHex = colors[i % colors.count]
                     try await put("light", light.id, HueActions.body(for: state))
-                case .end(let kelvin, let turnOff):
+                case .end(let kelvin, let turnOff, _):
                     // Reset the color separately from switching off, so a light that is off stays off.
                     if turnOff { try await put("light", light.id, ["on": ["on": false]]) }
                     try await put("light", light.id, ["color_temperature": ["mirek": min(500, max(153, 1_000_000 / max(kelvin, 1)))]])

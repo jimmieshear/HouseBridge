@@ -51,6 +51,12 @@ public struct HueInventory: Sendable {
     public var rooms: [Item] = []
     public var zones: [Item] = []
     public var scenes: [SceneItem] = []
+
+    /// Ids of every light in the named zones (case-insensitive; unknown names are ignored).
+    func zoneLightIds(_ names: [String]) -> [String] {
+        let wanted = Set(names.map { $0.lowercased() })
+        return zones.filter { wanted.contains($0.name.lowercased()) }.flatMap(\.lightIds)
+    }
 }
 
 /// Talks to a Hue bridge over the local CLIP v2 API.

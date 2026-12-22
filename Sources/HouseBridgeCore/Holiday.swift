@@ -5,9 +5,14 @@ import Foundation
 /// One step of a holiday theme, run against every color-capable Hue light.
 public enum HolidayStep: Sendable {
     /// Turn the lights on, each in the next palette color (lights sorted by name, so the same light gets the same color every night).
-    case start(colors: [String], brightness: Double?)
+    /// `except` names zones whose lights are left out (they belong to a scene theme).
+    case start(colors: [String], brightness: Double?, except: [String] = [])
     /// Back to normal: reset to white at `kelvin`, and switch off unless someone is home.
-    case end(kelvin: Int, turnOff: Bool)
+    case end(kelvin: Int, turnOff: Bool, except: [String] = [])
+    /// Scene theme: recall a Hue scene (e.g. an animated "Jolly") in a zone.
+    case scene(name: String, zone: String)
+    /// End of a scene theme: the zone goes off.
+    case sceneEnd(zone: String)
 }
 
 /// A holiday theme: on the days from `from` to `to`, during `between`, color-capable lights wear the holiday colors.
@@ -22,6 +27,10 @@ public struct Holiday: Sendable {
     public var from: MonthDay
     public var to: MonthDay
     public var colors: [String]
+    /// Scene theme (`scene:` + `zone:`): recalls a Hue scene in a zone instead of coloring every light, ends with the zone off,
+    /// and, like the evening-light rules, ignores presence holds.
+    public var scene: String?
+    public var zone: String?
     public var brightness: Double?
     public var between: TimeWindow
     public var normalKelvin: Int
@@ -66,14 +75,17 @@ extension ConfigLoader {
     }
 
     static func parseHoliday(_ r: Reader) throws -> Holiday {
-        try r.rejectUnknown(["name", "enabled", "from", "to", "colors", "brightness", "between", "normal_color_temp_kelvin"])
+        try r.rejectUnknown(["name", "enabled", "from", "to", "colors", "scene", "zone", "brightness", "between", "normal_color_temp_kelvin"])
         let name = try r.requireString("name")
         guard let from = parseMonthDay(try r.string("from")) else {
             throw ConfigError(path: r.path + ".from", message: "is required, as month-day: \"07-03\"")
         }
         let to = parseMonthDay(try r.string("to")) ?? from
-        let colors = try r.stringList("colors")
-        guard !colors.isEmpty else { throw ConfigError(path: r.path + ".colors", message: "needs at least one color, e.g. [\"#FF0000\", \"#FFFFFF\", \"#0000FF\"]") }
+        let scene = try r.string("scene"), zone = try r.string("zone")
+        if (scene == nil) != (zone == nil) { throw ConfigError(path: r.path, message: "'scene' and 'zone' go together") }
+        let colors = scene == nil ? try r.stringList("colors") : []
+        if scene != nil, r.map["colors"] != nil { throw ConfigError(path: r.path + ".colors", message: "not allowed with 'scene' (the scene sets the colors)") }
+        guard scene != nil || !colors.isEmpty else { throw ConfigError(path: r.path + ".colors", message: "needs at least one color, e.g. [\"#FF0000\", \"#FFFFFF\", \"#0000FF\"]") }
         for hex in colors where ColorMath.xy(fromHex: hex) == nil {
             throw ConfigError(path: r.path + ".colors", message: "'\(hex)' is not a hex color like \"#FFAA00\"")
         }
@@ -90,7 +102,7 @@ extension ConfigLoader {
             }
             window = TimeWindow(start: s, end: e)
         }
-        return Holiday(name: name, enabled: try r.bool("enabled") ?? true, from: from, to: to, colors: colors,
+        return Holiday(name: name, enabled: try r.bool("enabled") ?? true, from: from, to: to, colors: colors, scene: scene, zone: zone,
                        brightness: brightness, between: window, normalKelvin: kelvin)
     }
 }

@@ -710,15 +710,18 @@ public actor RuleEngine {
     /// mid-evening re-applies the colors); an end from the window's end until an hour later. Visible for tests.
     func dueHolidaySteps(at date: Date, done: Set<String>) -> [(key: String, holiday: Holiday, step: HolidayStep)] {
         var out: [(String, Holiday, HolidayStep)] = []
+        let sceneZones = config.holidays.filter { $0.enabled && $0.scene != nil }.compactMap(\.zone)
         for h in config.holidays where h.enabled {
             for (start, end) in h.upcoming(after: date.addingTimeInterval(-RuleEngine.holidayEndGrace), location: config.location, days: 3) {
                 let stamp = Int(start.timeIntervalSince1970)
                 if start <= date, date < end, !done.contains("\(h.name)|\(stamp)|start") {
-                    out.append(("\(h.name)|\(stamp)|start", h, .start(colors: h.colors, brightness: h.brightness)))
+                    out.append(("\(h.name)|\(stamp)|start", h, h.scene.map { .scene(name: $0, zone: h.zone!) }
+                        ?? .start(colors: h.colors, brightness: h.brightness, except: sceneZones)))
                 }
                 if end <= date, date < end.addingTimeInterval(RuleEngine.holidayEndGrace), !done.contains("\(h.name)|\(stamp)|end") {
                     // With someone home the lights may be in use: only the color is reset.
-                    out.append(("\(h.name)|\(stamp)|end", h, .end(kelvin: h.normalKelvin, turnOff: !anyHoldActive)))
+                    out.append(("\(h.name)|\(stamp)|end", h, h.scene != nil ? .sceneEnd(zone: h.zone!)
+                        : .end(kelvin: h.normalKelvin, turnOff: !anyHoldActive, except: sceneZones)))
                 }
             }
         }
@@ -744,13 +747,13 @@ public actor RuleEngine {
                 }
             }
             for (key, holiday, step) in dueHolidaySteps(at: now(), done: done) {
-                if case .start = step, anyHoldActive {
+                if case .start = step, anyHoldActive {   // scene themes are outdoor lights and ignore holds, like the evening rules
                     // Not marked done: if the hold ends before the window does, the theme starts then.
                     if skipLogged.insert(key).inserted { log(LogEntry(category: "holiday", message: "‘\(holiday.name)’ waiting: someone is home")) }
                     continue
                 }
                 done.insert(key)
-                log(LogEntry(category: "holiday", message: "‘\(holiday.name)’: \({ if case .start = step { return "lights on in holiday colors" } else { return "back to normal" } }())"))
+                log(LogEntry(category: "holiday", message: "‘\(holiday.name)’: \({ switch step { case .start: return "lights on in holiday colors"; case .scene(let n, let z): return "scene ‘\(n)’ on in ‘\(z)’"; case .sceneEnd(let z): return "‘\(z)’ off"; case .end: return "back to normal" } }())"))
                 do { try await RuleEngine.run(.holiday(step), executor: executor, log: log) }
                 catch { log(LogEntry(level: .error, category: "holiday", message: "‘\(holiday.name)’ failed: \(error)")) }
             }

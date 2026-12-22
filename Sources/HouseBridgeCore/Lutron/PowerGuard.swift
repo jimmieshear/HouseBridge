@@ -36,7 +36,7 @@ final class PowerGuard: @unchecked Sendable {
             return powers.filter { has($0.rooms, room.map { [$0] } ?? []) || has($0.zones, zone.map { [$0] } ?? []) }
         case .alarm(.start(let except, _, _, _)):
             return powers.filter { $0.rooms.isEmpty || $0.rooms.contains { r in !except.contains { $0.lowercased() == r.lowercased() } } }
-        case .holiday(.start):
+        case .holiday(.start), .holiday(.scene):
             return powers
         default:
             return []
